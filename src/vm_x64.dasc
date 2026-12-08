@@ -1804,14 +1804,14 @@ static void build_subroutines(BuildCtx *ctx)
   |  checknumtp [BASE], ->fff_fallback
   |  movsd xmm0, qword [BASE]
   |  mov RB, BASE
-  |  call extern log
+  |  call extern lj_vm_golog	// XRAY: Go's math.Log.
   |  mov BASE, RB
   |  jmp ->fff_resxmm0
   |
   |.macro math_extern, func
   |  .ffunc_n math_ .. func
   |  mov RB, BASE
-  |  call extern func
+  |  call extern lj_vm_go .. func	// XRAY: Go's math.
   |  mov BASE, RB
   |  jmp ->fff_resxmm0
   |.endmacro
@@ -1819,7 +1819,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.macro math_extern2, func
   |  .ffunc_nn math_ .. func
   |  mov RB, BASE
-  |  call extern func
+  |  call extern lj_vm_go .. func	// XRAY: Go's math.
   |  mov BASE, RB
   |  jmp ->fff_resxmm0
   |.endmacro
@@ -1857,7 +1857,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.else
   |  lea CARG1, TMP1
   |.endif
-  |  call extern frexp
+  |  call extern lj_vm_gofrexp	// XRAY: Go's Frexp.
   |  mov BASE, RB
   |  mov RBd, TMP1d
   |  mov PC, [BASE-8]
@@ -1925,8 +1925,9 @@ static void build_subroutines(BuildCtx *ctx)
   |.endif
   |6:
   |  movsd xmm1, qword [BASE+RA*8-8]
-  |7:
-  |  sseop xmm0, xmm1
+  |7:  // XRAY: v replaces the result if v > result (or <): a NaN or tie keeps it.
+  |  sseop xmm1, xmm0
+  |  movapd xmm0, xmm1
   |  add RAd, 1
   |  jmp <5
   |.endmacro
@@ -1943,6 +1944,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  mov PC, [BASE-8]
   |  cmp dword STR:RB->len, 1
   |  jb ->fff_res0			// Return no results for empty string.
+  |  ja ->fff_fallback			// XRAY: gopher-lua returns every byte.
   |  movzx RBd, byte STR:RB[1]
   |.if DUALNUM
   |  jmp ->fff_resi
@@ -1991,6 +1993,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.else
   |  checknumtp [BASE+16], ->fff_fallback
   |  cvttsd2si TMPRd, qword [BASE+16]
+  |  cmp TMPRd, 0x80000000;  je ->fff_fallback	// XRAY: past int32: Go's int.
   |.endif
   |1:
   |  mov STR:RB, [BASE]
@@ -2004,6 +2007,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.else
   |  checknumtp [BASE+8], ->fff_fallback
   |  cvttsd2si RAd, qword [BASE+8]
+  |  cmp RAd, 0x80000000;  je ->fff_fallback	// XRAY: past int32: Go's int.
   |.endif
   |  mov RCd, STR:RB->len
   |  cmp RCd, TMPRd			// len < end? (unsigned compare)
@@ -3444,6 +3448,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |.endmacro
     |
     |.macro ins_arithpost
+    |  // XRAY: gopher-lua stores a -0 result as 0 (allocator.LNumber2I).
+    |  xorps xmm1, xmm1
+    |  addsd xmm0, xmm1
     |  movsd qword [BASE+RA*8], xmm0
     |.endmacro
     |
@@ -3477,7 +3484,36 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   case BC_MODVN:
     |  ins_arithpre movsd, xmm1
     |->BC_MODVN_Z:
-    |  call ->vm_mod
+    |  // XRAY: gopher-lua's % (Go math.Mod). Two int32 integers, the divisor
+    |  // not 0 or -1: C's remainder plus the divisor if the signs differ is
+    |  // the exact result; other operands call Go's Mod.
+    |  cvttsd2si RCd, xmm0
+    |  cvtsi2sd xmm2, RCd
+    |  ucomisd xmm2, xmm0;  jne >1;  jp >1
+    |  cvttsd2si TMPRd, xmm1
+    |  cvtsi2sd xmm2, TMPRd
+    |  ucomisd xmm2, xmm1;  jne >1;  jp >1
+    |  lea ITYPEd, [TMPRd+1]
+    |  cmp ITYPEd, 1;  jbe >1		// Divisor 0 or -1.
+    |  mov RB, BASE
+    |  cdq
+    |  idiv TMPRd				// edx = remainder (sign of the dividend).
+    |  mov RCd, edx
+    |  mov BASE, RB
+    |  mov ITYPEd, RCd
+    |  xor ITYPEd, TMPRd
+    |  jns >2				// Same signs (or 0): done.
+    |  test RCd, RCd;  jz >2
+    |  add RCd, TMPRd
+    |2:
+    |  cvtsi2sd xmm0, RCd
+    |  ins_arithpost
+    |  ins_next
+    |1:
+    |  mov RB, BASE
+    |  call extern lj_vm_gomod
+    |  movzx RAd, PC_RA
+    |  mov BASE, RB
     |  ins_arithpost
     |  ins_next
     break;
@@ -3488,7 +3524,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   case BC_POW:
     |  ins_arithpre movsd, xmm1
     |  mov RB, BASE
-    |  call extern pow
+    |  call extern lj_vm_gopow		// XRAY: Go's math.Pow.
     |  movzx RAd, PC_RA
     |  mov BASE, RB
     |  ins_arithpost
@@ -4235,8 +4271,19 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   case BC_CALLT:
     |  ins_AD	// RA = base, RD = nargs+1
     |  lea RA, [BASE+RA*8+16]
-    |  mov KBASE, BASE			// Use KBASE for move + vmeta_call hint.
     |  mov LFUNC:RB, [RA-16]
+    |  // XRAY: a C function or a PROTO_NOTAIL one is not tail-called: the
+    |  // CALL that follows runs it (see parse_return).
+    |  checktp_nc LFUNC:RB, LJ_TFUNC, >9
+    |  mov TMPR, LFUNC:RB
+    |  cleartp TMPR
+    |  cmp byte LFUNC:TMPR->ffid, 0
+    |  jne >6
+    |  mov TMPR, LFUNC:TMPR->pc
+    |  test byte [TMPR+PC2PROTO(flags)], PROTO_NOTAIL
+    |  jnz >6
+    |9:
+    |  mov KBASE, BASE			// Use KBASE for move + vmeta_call hint.
     |  checktp_nc LFUNC:RB, LJ_TFUNC, ->vmeta_call
     |->BC_CALLT_Z:
     |  mov PC, [BASE-8]
@@ -4286,6 +4333,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |8:
     |  add PCd, FRAME_VARG
     |  jmp <1
+    |
+    |6:  // XRAY: not tail-called, see above.
+    |  ins_next
     break;
 
   case BC_ITERC:
@@ -4913,6 +4963,8 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
       |  call aword [DISPATCH+DISPATCH_GL(wrapf)]
     }
     |  // nresults returned in eax (RD).
+    |  // XRAY: the ABI leaves rax's upper half undefined (Rust uses that).
+    |  mov RDd, RDd
     |  mov BASE, L:RB->base
     |  mov [DISPATCH+DISPATCH_GL(cur_L)], L:RB
     |  set_vmstate INTERP

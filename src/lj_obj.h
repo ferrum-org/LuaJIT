@@ -336,6 +336,7 @@ enum {
   UDTYPE_IO_FILE,	/* I/O library FILE. */
   UDTYPE_FFI_CLIB,	/* FFI C library namespace. */
   UDTYPE_BUFFER,	/* String buffer. */
+  UDTYPE_GOMATCH,	/* XRAY: string.gmatch state, a GCRef to its subject first. */
   UDTYPE__MAX
 };
 
@@ -400,6 +401,8 @@ typedef struct GCproto {
 #define PROTO_VARARG		0x02	/* Vararg function. */
 #define PROTO_FFI		0x04	/* Uses BC_KCDATA for FFI datatypes. */
 #define PROTO_NOJIT		0x08	/* JIT disabled for this function. */
+/* XRAY: never tail-called (a "=" chunk: the sandbox's helpers). */
+#define PROTO_NOTAIL		PROTO_NOJIT
 #define PROTO_ILOOP		0x10	/* Patched bytecode with ILOOP etc. */
 #define PROTO_BITOP		0x80	/* Uses bit operator bytecodes. */
 /* Only used during parsing. */

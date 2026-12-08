@@ -41,16 +41,22 @@
 
 #define LJLIB_MODULE_base
 
+/* XRAY: gopher-lua baseAssert (the VM returns a true value's arguments). */
 LJLIB_ASM(assert)		LJLIB_REC(.)
 {
-  lj_lib_checkany(L, 1);
-  if (L->top == L->base+1)
-    lj_err_caller(L, LJ_ERR_ASSERT);
-  else if (tvisstr(L->base+1) || tvisnumber(L->base+1))
-    lj_err_callermsg(L, strdata(lj_lib_checkstr(L, 2)));
-  else
-    lj_err_run(L);
+  GCstr *msg;
+  if (L->base < L->top && tvistruecond(L->base)) return FFH_RETRY;
+  msg = lj_lib_optgostr(L, 2);
+  if (msg) lj_lib_goerrorl(L, strdata(msg), msg->len);
+  lj_lib_goerror(L, "assertion failed!");
   return FFH_UNREACHABLE;
+}
+
+/* gopher-lua's type name of argument narg (none is nil). */
+static const char *base_gotypename(lua_State *L, int narg)
+{
+  int t = lua_type(L, narg);
+  return t == LUA_TNONE ? "nil" : lua_typename(L, t);
 }
 
 /* ORDER LJ_T */
@@ -86,8 +92,10 @@ LJLIB_ASM(next)			LJLIB_REC(.)
 #if LJ_52 || LJ_HASFFI
 static int ffh_pairs(lua_State *L, MMS mm)
 {
-  TValue *o = lj_lib_checkany(L, 1);
-  cTValue *mo = lj_meta_lookup(L, o, mm);
+  TValue *o = L->base;
+  cTValue *mo;
+  if (o >= L->top) lj_err_argt(L, 1, LUA_TTABLE);  /* XRAY: gopher-lua. */
+  mo = lj_meta_lookup(L, o, mm);
   if ((LJ_52 || tviscdata(o)) && !tvisnil(mo)) {
     L->top = o+1;  /* Only keep one argument. */
     copyTV(L, L->base-1-LJ_FR2, mo);  /* Replace callable. */
@@ -224,101 +232,93 @@ LJLIB_CF(rawlen)		LJLIB_REC(.)
 }
 #endif
 
+/* XRAY: gopher-lua baseUnpack. */
 LJLIB_CF(unpack)		LJLIB_REC(.)
 {
   GCtab *t = lj_lib_checktab(L, 1);
-  int32_t n, i = lj_lib_optint(L, 2, 1);
-  int32_t e = (L->base+3-1 < L->top && !tvisnil(L->base+3-1)) ?
-	      lj_lib_checkint(L, 3) : (int32_t)lj_tab_len(t);
-  uint32_t nu;
+  int64_t i = lj_lib_optgoint(L, 2, 1);
+  int64_t e = lj_lib_optgoint(L, 3, (int64_t)lj_tab_len(t));
+  uint64_t k, n;
   if (i > e) return 0;
-  nu = (uint32_t)e - (uint32_t)i;
-  n = (int32_t)(nu+1);
-  if (nu >= LUAI_MAXCSTACK || !lua_checkstack(L, n))
-    lj_err_caller(L, LJ_ERR_UNPACK);
-  do {
-    cTValue *tv = lj_tab_getint(t, i);
-    if (tv) {
-      copyTV(L, L->top++, tv);
+  n = (uint64_t)e - (uint64_t)i;
+  if (n >= 1000000) lj_lib_goerror(L, "registry overflow");
+  if (++n > LUA_MINSTACK) lj_lib_goreserve(L, (int64_t)n);
+  if (i >= 0 && e < (int64_t)t->asize) {  /* All in the array part. */
+    TValue *a = tvref(t->array) + i;
+    for (k = 0; k < n; k++) copyTV(L, L->top++, &a[k]);
+    return (int)n;
+  }
+  for (k = 0; k < n; k++, i++) {
+    cTValue *tv;
+    if (i >= INT32_MIN && i <= INT32_MAX) {
+      tv = lj_tab_getint(t, (int32_t)i);
     } else {
-      setnilV(L->top++);
+      TValue key;
+      setnumV(&key, (lua_Number)i);
+      tv = lj_tab_get(L, t, &key);
     }
-    if (i >= e) break;
-    i++;
-  } while (1);
-  return n;
+    if (tv) copyTV(L, L->top++, tv); else setnilV(L->top++);
+  }
+  return (int)n;
 }
 
+/* XRAY: gopher-lua baseSelect. */
 LJLIB_CF(select)		LJLIB_REC(.)
 {
   int32_t n = (int32_t)(L->top - L->base);
-  if (n >= 1 && tvisstr(L->base) && *strVdata(L->base) == '#') {
+  TValue *o = L->base;
+  if (n >= 1 && tvisnumber(o)) {
+    int64_t i = tvisint(o) ? (int64_t)intV(o) : lj_lib_goint(numV(o));
+    if (i < 0) i = n + i; else if (i > n) i = n;
+    if (i < 1) luaL_argerror(L, 1, "index out of range");
+    return (int)(n - i);
+  } else if (n >= 1 && tvisstr(o)) {
+    if (!(strV(o)->len == 1 && *strVdata(o) == '#')) {
+      lj_strfmt_pushf(L, "invalid string '%s'", strVdata(o));
+      luaL_argerror(L, 1, strVdata(L->top-1));
+    }
     setintV(L->top-1, n-1);
     return 1;
-  } else {
-    int32_t i = lj_lib_checkint(L, 1);
-    if (i < 0) i = n + i; else if (i > n) i = n;
-    if (i < 1)
-      lj_err_arg(L, 1, LJ_ERR_IDXRNG);
-    return n - i;
   }
+  lj_strfmt_pushf(L, "number or string expected, got %s",
+		  base_gotypename(L, 1));
+  luaL_argerror(L, 1, strVdata(L->top-1));
+  return 0;
 }
 
 /* -- Base library: conversions ------------------------------------------- */
 
+/* XRAY: gopher-lua baseToNumber: with "." Go's ParseFloat, else ParseInt
+** in base (10, or 16 after "0x" when no base is given). The VM returns a
+** number given alone.
+*/
 LJLIB_ASM(tonumber)		LJLIB_REC(.)
 {
-  int32_t base = lj_lib_optint(L, 2, 10);
-  if (base == 10) {
-    TValue *o = lj_lib_checkany(L, 1);
-    if (lj_strscan_numberobj(o)) {
-      copyTV(L, L->base-1-LJ_FR2, o);
+  TValue *ob = L->base+1, r;
+  int nobase = !(ob < L->top) || tvisnil(ob);
+  int64_t base = lj_lib_optgoint(L, 2, 10);
+  TValue *o = lj_lib_checkany(L, 1);
+  if (tvisnumber(o)) {
+    copyTV(L, L->base-1-LJ_FR2, o);
+    return FFH_RES(1);
+  } else if (tvisstr(o)) {
+    const char *s = strVdata(o);
+    MSize len = strV(o)->len;
+    int ok;
+    while (len && (*s == ' ' || *s == '\t' || *s == '\n')) s++, len--;
+    while (len && (s[len-1] == ' ' || s[len-1] == '\t' || s[len-1] == '\n'))
+      len--;
+    if (memchr(s, '.', len)) {
+      ok = lj_strscan_gofloat(strVdata(o), strV(o)->len, s, len, &r);
+    } else {
+      if (nobase && len >= 2 && s[0] == '0' && (s[1] | 0x20) == 'x') {
+	base = 16; s += 2; len -= 2;
+      }
+      ok = lj_strscan_goint(s, len, base, &r);
+    }
+    if (ok) {
+      setnumV(L->base-1-LJ_FR2, r.n);
       return FFH_RES(1);
-    }
-#if LJ_HASFFI
-    if (tviscdata(o)) {
-      CTState *cts = ctype_cts(L);
-      CType *ct = lj_ctype_rawref(cts, cdataV(o)->ctypeid);
-      if (ctype_isenum(ct->info)) ct = ctype_child(cts, ct);
-      if (ctype_isnum(ct->info) || ctype_iscomplex(ct->info)) {
-	if (LJ_DUALNUM && ctype_isinteger_or_bool(ct->info) &&
-	    ct->size <= 4 && !(ct->size == 4 && (ct->info & CTF_UNSIGNED))) {
-	  int32_t i;
-	  lj_cconv_ct_tv(cts, ctype_get(cts, CTID_INT32), (uint8_t *)&i, o, 0);
-	  setintV(L->base-1-LJ_FR2, i);
-	  return FFH_RES(1);
-	}
-	lj_cconv_ct_tv(cts, ctype_get(cts, CTID_DOUBLE),
-		       (uint8_t *)&(L->base-1-LJ_FR2)->n, o, 0);
-	return FFH_RES(1);
-      }
-    }
-#endif
-  } else {
-    const char *p = strdata(lj_lib_checkstr(L, 1));
-    char *ep;
-    unsigned int neg = 0;
-    unsigned long ul;
-    if (base < 2 || base > 36)
-      lj_err_arg(L, 2, LJ_ERR_BASERNG);
-    while (lj_char_isspace((unsigned char)(*p))) p++;
-    if (*p == '-') { p++; neg = 1; } else if (*p == '+') { p++; }
-    if (lj_char_isalnum((unsigned char)(*p))) {
-      ul = strtoul(p, &ep, base);
-      if (p != ep) {
-	while (lj_char_isspace((unsigned char)(*ep))) ep++;
-	if (*ep == '\0') {
-	  if (LJ_DUALNUM && LJ_LIKELY(ul < 0x80000000u+neg)) {
-	    if (neg) ul = ~ul+1u;
-	    setintV(L->base-1-LJ_FR2, (int32_t)ul);
-	  } else {
-	    lua_Number n = (lua_Number)ul;
-	    if (neg) n = -n;
-	    setnumV(L->base-1-LJ_FR2, n);
-	  }
-	  return FFH_RES(1);
-	}
-      }
     }
   }
   setnilV(L->base-1-LJ_FR2);
@@ -343,10 +343,11 @@ LJLIB_ASM(tostring)		LJLIB_REC(.)
 
 LJLIB_CF(error)
 {
-  int32_t level = lj_lib_optint(L, 2, 1);
+  int64_t level = (lj_lib_checkany(L, 1), lj_lib_optgoint(L, 2, 1));  /* XRAY */
   lua_settop(L, 1);
-  if (lua_isstring(L, 1) && level > 0) {
-    luaL_where(L, level);
+  /* XRAY: like gopher-lua, only strings, and level 1 names error's caller. */
+  if (lua_type(L, 1) == LUA_TSTRING && level > 0) {
+    luaL_where(L, (int)(level - 1 > INT32_MAX ? INT32_MAX : level - 1));
     lua_pushvalue(L, 1);
     lua_concat(L, 2);
   }
@@ -355,7 +356,8 @@ LJLIB_CF(error)
 
 LJLIB_ASM(pcall)		LJLIB_REC(.)
 {
-  lj_lib_checkany(L, 1);
+  if (L->base >= L->top)  /* XRAY: gopher-lua's text. */
+    lj_lib_goerror(L, "bad argument #1 to (anonymous) (value expected)");
   lj_lib_checkfunc(L, 2);  /* For xpcall only. */
   return FFH_UNREACHABLE;
 }

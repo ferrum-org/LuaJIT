@@ -4,6 +4,7 @@
 */
 
 #include <math.h>
+#include <stdlib.h>
 
 #define lj_strscan_c
 #define LUA_CORE
@@ -532,23 +533,161 @@ StrScanFmt lj_strscan_scan(const uint8_t *p, MSize len, TValue *o,
   }
 }
 
+/* -- XRAY: gopher-lua's string to number conversion --------------------- */
+
+/* Go strconv underscoreOK: '_' only between digits (or after a base
+** prefix); s may start with a sign. */
+static int go_underscore_ok(const char *s, MSize len)
+{
+  int saw = '^', hex = 0;
+  MSize i = 0;
+  if (len && (*s == '+' || *s == '-')) s++, len--;
+  if (len >= 2 && s[0] == '0' &&
+      ((s[1]|0x20) == 'b' || (s[1]|0x20) == 'o' || (s[1]|0x20) == 'x')) {
+    i = 2; saw = '0'; hex = (s[1]|0x20) == 'x';
+  }
+  for (; i < len; i++) {
+    int c = (uint8_t)s[i];
+    if (lj_char_isdigit(c) || (hex && lj_char_isxdigit(c))) {
+      saw = '0';
+    } else if (c == '_') {
+      if (saw != '0') return 0;
+      saw = '_';
+    } else {
+      if (saw == '_') return 0;
+      saw = '!';
+    }
+  }
+  return saw != '_';
+}
+
+/* Go strconv.ParseInt(s, base, 64): base 0 reads a prefix and allows
+** underscores, other bases are 2 to 36. */
+int lj_strscan_goint(const char *s, MSize len, int64_t gobase, TValue *o)
+{
+  const char *d = s;
+  MSize n = len;
+  int neg = 0, underscores = 0;
+  uint64_t base = 10, v = 0, cutoff;
+  if (n && (*d == '+' || *d == '-')) { neg = *d == '-'; d++; n--; }
+  if (n == 0) return 0;
+  if (gobase != 0) {
+    if (gobase < 2 || gobase > 36) return 0;
+    base = (uint64_t)gobase;
+  } else if (d[0] == '0') {
+    int c = n >= 3 ? (d[1]|0x20) : 0;
+    if (c == 'b') { base = 2; d += 2; n -= 2; }
+    else if (c == 'o') { base = 8; d += 2; n -= 2; }
+    else if (c == 'x') { base = 16; d += 2; n -= 2; }
+    else { base = 8; d++; n--; }
+  }
+  cutoff = base == 10 ? U64x(19999999,9999999a) : ~(uint64_t)0 / base + 1;
+  for (; n; d++, n--) {
+    int c = (uint8_t)*d;
+    uint64_t digit;
+    if (c == '_' && gobase == 0) { underscores = 1; continue; }
+    if (lj_char_isdigit(c)) digit = (uint64_t)(c - '0');
+    else if ((c|0x20) >= 'a' && (c|0x20) <= 'z') digit = (uint64_t)((c|0x20) - 'a' + 10);
+    else return 0;
+    if (digit >= base) return 0;
+    if (v >= cutoff) return 0;  /* Overflow (Go's ParseUint check). */
+    v = v*base + digit;
+    if (v < digit) return 0;
+  }
+  if (underscores && !go_underscore_ok(s + (s[0] == '+' || s[0] == '-'),
+				      len - (s[0] == '+' || s[0] == '-')))
+    return 0;
+  if (neg ? v > U64x(80000000,00000000) : v >= U64x(80000000,00000000))
+    return 0;
+  o->n = neg ? (v == U64x(80000000,00000000) ? -9223372036854775808.0 :
+	       (double)-(int64_t)v) : (double)(int64_t)v;
+  return 1;
+}
+
+/* Go strconv.ParseFloat(s, 64): Go's syntax, the value scanned by LuaJIT
+** (correctly rounded) from str (NUL-terminated, s trimmed in it) or a
+** copy without underscores; out of range is an error. */
+int lj_strscan_gofloat(const char *full, MSize fulllen, const char *s,
+		       MSize len, TValue *o)
+{
+  const char *d = s;
+  MSize n = len, i = 0, k, end;
+  int hex = 0, dot = 0, digits = 0, underscores = 0, neg;
+  TValue v;  /* o may be the string's own slot: written on success only. */
+  /* "inf", "infinity" (signed too), "nan". */
+  neg = n && (*d == '+' || *d == '-');
+  if (n - neg == 3 || n - neg == 8) {
+    const char *w = d + neg, *ref = "infinity";
+    for (k = 0; k < n - neg && (w[k]|0x20) == ref[k]; k++) ;
+    if (k == n - neg) {
+      o->n = (*d == '-') ? -HUGE_VAL : HUGE_VAL;  /* XRAY: MSVC rejects 1.0/0.0 */
+      return 1;
+    }
+  }
+  if (n == 3 && (d[0]|0x20) == 'n' && (d[1]|0x20) == 'a' && (d[2]|0x20) == 'n') {
+    setnanV(o);
+    return 1;
+  }
+  if (neg) i = 1;
+  if (i + 2 < n && d[i] == '0' && (d[i+1]|0x20) == 'x') { hex = 1; i += 2; }
+  for (; i < n; i++) {
+    int c = (uint8_t)d[i];
+    if (c == '_') underscores = 1;
+    else if (c == '.') { if (dot) break; dot = 1; }
+    else if (lj_char_isdigit(c) || (hex && lj_char_isxdigit(c))) digits = 1;
+    else break;
+  }
+  if (!digits) return 0;
+  if (i < n && (d[i]|0x20) == (hex ? 'p' : 'e')) {
+    i++;
+    if (i < n && (d[i] == '+' || d[i] == '-')) i++;
+    if (i >= n || !lj_char_isdigit((uint8_t)d[i])) return 0;
+    for (; i < n && (lj_char_isdigit((uint8_t)d[i]) || d[i] == '_'); i++)
+      if (d[i] == '_') underscores = 1;
+  } else if (hex) {
+    return 0;  /* Must have an exponent. */
+  }
+  end = i;
+  if (end != n || (underscores && !go_underscore_ok(s, end))) return 0;
+  if (underscores) {
+    char *buf = (char *)malloc(n + 1);
+    StrScanFmt fmt;
+    if (!buf) return 0;
+    for (i = 0, k = 0; i < n; i++) if (d[i] != '_') buf[k++] = d[i];
+    buf[k] = '\0';
+    fmt = lj_strscan_scan((const uint8_t *)buf, k, &v, STRSCAN_OPT_TONUM);
+    free(buf);
+    if (fmt != STRSCAN_NUM) return 0;
+  } else if (lj_strscan_scan((const uint8_t *)full, fulllen, &v,
+			    STRSCAN_OPT_TONUM) != STRSCAN_NUM) {
+    return 0;
+  }
+  if (v.n == HUGE_VAL || v.n == -HUGE_VAL) return 0;
+  o->n = v.n;
+  return 1;
+}
+
+/* gopher-lua parseNumber: s trimmed of " \t\n", then ParseInt, else
+** ParseFloat. full (len fulllen) must be NUL-terminated. */
+int lj_strscan_go(const char *full, MSize fulllen, TValue *o)
+{
+  const char *s = full;
+  MSize len = fulllen;
+  while (len && (*s == ' ' || *s == '\t' || *s == '\n')) s++, len--;
+  while (len && (s[len-1] == ' ' || s[len-1] == '\t' || s[len-1] == '\n')) len--;
+  return lj_strscan_goint(s, len, 0, o) ||
+	 lj_strscan_gofloat(full, fulllen, s, len, o);
+}
+
 int LJ_FASTCALL lj_strscan_num(GCstr *str, TValue *o)
 {
-  StrScanFmt fmt = lj_strscan_scan((const uint8_t *)strdata(str), str->len, o,
-				   STRSCAN_OPT_TONUM);
-  lj_assertX(fmt == STRSCAN_ERROR || fmt == STRSCAN_NUM, "bad scan format");
-  return (fmt != STRSCAN_ERROR);
+  return lj_strscan_go(strdata(str), str->len, o);  /* XRAY */
 }
 
 #if LJ_DUALNUM
 int LJ_FASTCALL lj_strscan_number(GCstr *str, TValue *o)
 {
-  StrScanFmt fmt = lj_strscan_scan((const uint8_t *)strdata(str), str->len, o,
-				   STRSCAN_OPT_TOINT);
-  lj_assertX(fmt == STRSCAN_ERROR || fmt == STRSCAN_NUM || fmt == STRSCAN_INT,
-	     "bad scan format");
-  if (fmt == STRSCAN_INT) setitype(o, LJ_TISNUM);
-  return (fmt != STRSCAN_ERROR);
+  return lj_strscan_go(strdata(str), str->len, o);  /* XRAY */
 }
 #endif
 

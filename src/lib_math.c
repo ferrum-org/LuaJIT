@@ -15,6 +15,8 @@
 #include "lj_obj.h"
 #include "lj_err.h"
 #include "lj_lib.h"
+#include "lj_frame.h"
+#include "lj_ff.h"
 #include "lj_vm.h"
 #include "lj_prng.h"
 
@@ -51,22 +53,23 @@ LJLIB_ASM_(math_modf)
 
 LJLIB_ASM(math_log)		LJLIB_REC(math_log)
 {
-  double x = lj_lib_checknum(L, 1);
-  if (L->base+1 < L->top) {
-    double y = lj_lib_checknum(L, 2);
-#ifdef LUAJIT_NO_LOG2
-    x = log(x); y = 1.0 / log(y);
-#else
-    x = lj_vm_log2(x); y = 1.0 / lj_vm_log2(y);
-#endif
-    setnumV(L->base-1-LJ_FR2, x*y);  /* Do NOT join the expression to x / y. */
-    return FFH_RES(1);
-  }
-  return FFH_RETRY;
+  /* XRAY: gopher-lua's math.log takes no base. */
+  setnumV(L->base-1-LJ_FR2, lj_vm_golog(lj_lib_checknum(L, 1)));
+  return FFH_RES(1);
 }
 
-LJLIB_LUA(math_deg) /* function(x) return x * 57.29577951308232 end */
-LJLIB_LUA(math_rad) /* function(x) return x * 0.017453292519943295 end */
+/* XRAY: gopher-lua's x * 180 / math.Pi and x * math.Pi / 180. */
+LJLIB_CF(math_deg)
+{
+  lua_pushnumber(L, lj_lib_checknum(L, 1) * 180 / 3.141592653589793);
+  return 1;
+}
+
+LJLIB_CF(math_rad)
+{
+  lua_pushnumber(L, lj_lib_checknum(L, 1) * 3.141592653589793 / 180);
+  return 1;
+}
 
 LJLIB_ASM(math_atan2)		LJLIB_REC(.)
 {
@@ -88,11 +91,20 @@ LJLIB_ASM(math_ldexp)		LJLIB_REC(.)
   return FFH_RETRY;
 }
 
+/* XRAY: gopher-lua's mathMin/mathMax: a NaN or a tie keeps the earlier. */
 LJLIB_ASM(math_min)		LJLIB_REC(math_minmax IR_MIN)
 {
-  int i = 0;
-  do { lj_lib_checknumber(L, ++i); } while (L->base+i < L->top);
-  return FFH_RETRY;
+  int i, n = (int)(L->top - L->base);
+  int max = curr_func(L)->c.ffid == FF_math_max;
+  lua_Number r;
+  if (n == 0) lj_lib_goerror(L, "wrong number of arguments");
+  r = lj_lib_checknum(L, 1);
+  for (i = 2; i <= n; i++) {
+    lua_Number v = lj_lib_checknum(L, i);
+    if (max ? v > r : v < r) r = v;
+  }
+  setnumV(L->base-1-LJ_FR2, r);
+  return FFH_RES(1);
 }
 LJLIB_ASM_(math_max)		LJLIB_REC(math_minmax IR_MAX)
 
@@ -129,53 +141,37 @@ static void random_seed(PRNGState *rs, double d)
 
 /* PRNG extract function. */
 LJLIB_PUSH(top-2)  /* Upvalue holds userdata with PRNGState. */
+/* XRAY: gopher-lua mathRandom: Go's rand.Float64, rand.Intn(n) + 1 and
+** rand.Intn(m - n + 1) + n over Go ints (a panic for an empty range).
+*/
+static LJ_AINLINE int64_t math_gointn(lua_State *L, PRNGState *rs, int64_t n)
+{
+  if (n <= 0) {
+    lua_pushliteral(L, "invalid argument to Intn");
+    lj_err_run(L);
+  }
+  return (int64_t)(lj_prng_u64(rs) % (uint64_t)n);
+}
+
 LJLIB_CF(math_random)		LJLIB_REC(.)
 {
   int n = (int)(L->top - L->base);
   PRNGState *rs = (PRNGState *)(uddata(udataV(lj_lib_upvalue(L, 1))));
-  U64double u;
-  double d;
-  u.u64 = lj_prng_u64d(rs);
-  d = u.d - 1.0;
-  if (n > 0) {
-#if LJ_DUALNUM
-    int isint = 1;
-    double r1;
-    lj_lib_checknumber(L, 1);
-    if (tvisint(L->base)) {
-      r1 = (lua_Number)intV(L->base);
-    } else {
-      isint = 0;
-      r1 = numV(L->base);
-    }
-#else
-    double r1 = lj_lib_checknum(L, 1);
-#endif
-    if (n == 1) {
-      d = lj_vm_floor(d*r1) + 1.0;  /* d is an int in range [1, r1] */
-    } else {
-#if LJ_DUALNUM
-      double r2;
-      lj_lib_checknumber(L, 2);
-      if (tvisint(L->base+1)) {
-	r2 = (lua_Number)intV(L->base+1);
-      } else {
-	isint = 0;
-	r2 = numV(L->base+1);
-      }
-#else
-      double r2 = lj_lib_checknum(L, 2);
-#endif
-      d = lj_vm_floor(d*(r2-r1+1.0)) + r1;  /* d is an int in range [r1, r2] */
-    }
-#if LJ_DUALNUM
-    if (isint) {
-      setintV(L->top-1, lj_num2int(d));
-      return 1;
-    }
-#endif
-  }  /* else: d is a double in range [0, 1] */
-  setnumV(L->top++, d);
+  lua_Number r;
+  if (n == 0) {
+    U64double u;
+    u.u64 = lj_prng_u64d(rs);
+    r = u.d - 1.0;
+  } else if (n == 1) {
+    int64_t m = lj_lib_checkgoint(L, 1);
+    r = (lua_Number)(int64_t)((uint64_t)math_gointn(L, rs, m) + 1);
+  } else {
+    int64_t lo = lj_lib_checkgoint(L, 1);
+    int64_t hi = (int64_t)((uint64_t)lj_lib_checkgoint(L, 2) + 1);
+    int64_t k = math_gointn(L, rs, (int64_t)((uint64_t)hi - (uint64_t)lo));
+    r = (lua_Number)(int64_t)((uint64_t)k + (uint64_t)lo);
+  }
+  setnumV(L->top++, r);
   return 1;
 }
 

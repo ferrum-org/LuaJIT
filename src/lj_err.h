@@ -34,6 +34,10 @@ LJ_FUNC_NORET void lj_err_lex(lua_State *L, GCstr *src, const char *tok,
 LJ_FUNC_NORET void lj_err_optype(lua_State *L, cTValue *o, ErrMsg opm);
 LJ_FUNC_NORET void lj_err_comp(lua_State *L, cTValue *o1, cTValue *o2);
 LJ_FUNC_NORET void lj_err_optype_call(lua_State *L, TValue *o);
+LJ_FUNC_NORET void lj_err_index(lua_State *L, cTValue *o, cTValue *k);
+LJ_FUNC_NORET void lj_err_undef(lua_State *L, const char *mm);
+LJ_FUNC_NORET void lj_err_arith(lua_State *L, const char *op,
+				const char *t1, const char *t2);
 LJ_FUNC_NORET void lj_err_callermsg(lua_State *L, const char *msg);
 LJ_FUNC_NORET void lj_err_callerv(lua_State *L, ErrMsg em, ...);
 LJ_FUNC_NORET void lj_err_caller(lua_State *L, ErrMsg em);

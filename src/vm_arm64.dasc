@@ -1480,13 +1480,13 @@ static void build_subroutines(BuildCtx *ctx)
   |
   |.macro math_extern, func
   |  .ffunc_n math_ .. func
-  |  bl extern func
+  |  bl extern lj_vm_go .. func	// XRAY: Go's math.
   |  b ->fff_resn
   |.endmacro
   |
   |.macro math_extern2, func
   |  .ffunc_nn math_ .. func
-  |  bl extern func
+  |  bl extern lj_vm_go .. func	// XRAY: Go's math.
   |  b ->fff_resn
   |.endmacro
   |
@@ -1503,7 +1503,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  ldr FARG1, [BASE]
   |   bne ->fff_fallback			// Need exactly 1 argument.
   |  checknum CARG1, ->fff_fallback
-  |  bl extern log
+  |  bl extern lj_vm_golog	// XRAY: Go's math.Log.
   |  b ->fff_resn
   |
   |  math_extern log10
@@ -1531,7 +1531,7 @@ static void build_subroutines(BuildCtx *ctx)
   |
   |.ffunc_n math_frexp
   |  add CARG1, sp, TMPDofs
-  |  bl extern frexp
+  |  bl extern lj_vm_gofrexp	// XRAY: Go's Frexp.
   |   ldr CARG2w, TMPD
   |    ldr PC, [BASE, FRAME_PC]
   |  str d0, [BASE, #-16]
@@ -1588,8 +1588,9 @@ static void build_subroutines(BuildCtx *ctx)
   |  b <6
   |.endmacro
   |
-  |  math_minmax math_min, gt, pl
-  |  math_minmax math_max, lt, le
+  |  // XRAY: v replaces the result if v < result (or >): NaN, tie keep it.
+  |  math_minmax math_min, gt, gt
+  |  math_minmax math_max, lt, mi
   |
   |//-- String library -----------------------------------------------------
   |
@@ -1602,6 +1603,8 @@ static void build_subroutines(BuildCtx *ctx)
   |  bne ->fff_fallback
   |  ldrb TMP0w, STR:CARG1[1]		// Access is always ok (NUL at end).
   |   ldr CARG3w, STR:CARG1->len
+  |   cmp CARG3w, #1			// XRAY: gopher-lua returns every byte.
+  |   bhi ->fff_fallback
   |  add_TISNUM TMP0, TMP0
   |  str TMP0, [BASE, #-16]
   |  mov RC, #(0+1)*8
@@ -2806,11 +2809,23 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |.endmacro
     |
     |.macro ins_arithmod, res, reg1, reg2
-    |  fdiv d2, reg1, reg2
-    |  frintm d2, d2
-    |  // Cannot use fmsub, because FMA is not enabled by default.
-    |  fmul d2, d2, reg2
-    |  fsub res, reg1, d2
+    |  // XRAY: gopher-lua's % (Go math.Mod); res, reg1, reg2 are d0, d0, d1.
+    |  // Two int32 integers, the divisor not 0: vm_modi is the exact result.
+    |  fcvtzs CARG1w, d0
+    |  fcvtzs CARG2w, d1
+    |  scvtf d2, CARG1w
+    |  scvtf d3, CARG2w
+    |  fcmp d2, d0
+    |  bne >8
+    |  fcmp d3, d1
+    |  bne >8
+    |  cbz CARG2w, >8
+    |  bl ->vm_modi
+    |  scvtf d0, CARG1w
+    |  b >9
+    |8:
+    |  bl extern lj_vm_gomod
+    |9:
     |.endmacro
     |
     |.macro ins_arithdn, intins, fpins
@@ -2838,6 +2853,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_arithload FARG1, FARG2
     |  ins_arithfallback ins_arithcheck_num
     |  fpins FARG1, FARG1, FARG2
+    |  // XRAY: gopher-lua stores a -0 result as 0 (allocator.LNumber2I).
+    |  fmov d2, xzr
+    |  fadd FARG1, FARG1, d2
     |  str FARG1, [BASE, RA, lsl #3]
     |  b <4
     |.endmacro
@@ -2848,10 +2866,12 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ins_arithload FARG1, FARG2
     |  ins_arithfallback ins_arithcheck_num
     |.if "fpins" == "fpow"
-    |  bl extern pow
+    |  bl extern lj_vm_gopow		// XRAY: Go's math.Pow.
     |.else
     |  fpins FARG1, FARG1, FARG2
     |.endif
+    |  fmov d2, xzr				// XRAY: -0 is stored as 0.
+    |  fadd FARG1, FARG1, d2
     |  str FARG1, [BASE, RA, lsl #3]
     |  ins_next
     |.endmacro
@@ -3540,6 +3560,13 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  ldr TMP1, [RA], #16
     |   sub NARGS8:RC, NARGS8:RC, #8
     |  checktp CARG3, TMP1, LJ_TFUNC, ->vmeta_callt
+    |  // XRAY: a C function or a PROTO_NOTAIL one is not tail-called: the
+    |  // CALL that follows runs it (see parse_return).
+    |  ldrb TMP2w, LFUNC:CARG3->ffid
+    |  cbnz TMP2w, >6
+    |  ldr TMP2, LFUNC:CARG3->pc
+    |  ldrb TMP2w, [TMP2, #PC2PROTO(flags)]
+    |  tbnz TMP2w, #3, >6			// PROTO_NOTAIL
     |  ldr PC, [BASE, FRAME_PC]
     |->BC_CALLT2_Z:
     |   mov RB, #0
@@ -3581,6 +3608,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  tst PC, #FRAME_TYPE
     |  csel TMP2, RB, TMP2, ne		// Clear ffid if no Lua function below.
     |  b <1
+    |
+    |6:  // XRAY: not tail-called, see above.
+    |  ins_next
     break;
 
   case BC_ITERC:

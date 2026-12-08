@@ -259,6 +259,60 @@ int32_t lj_lib_optint(lua_State *L, int narg, int32_t def)
   return (o < L->top && !tvisnil(o)) ? lj_lib_checkint(L, narg) : def;
 }
 
+/* XRAY: Go's int() of a float64 on amd64 (NaN, out of range: MinInt64). */
+int64_t lj_lib_goint(lua_Number n)
+{
+  if (!(n >= -9223372036854775808.0 && n < 9223372036854775808.0))
+    return INT64_MIN;
+  return (int64_t)n;
+}
+
+/* XRAY: gopher-lua CheckInt: a number only (no string). */
+int64_t lj_lib_checkgoint(lua_State *L, int narg)
+{
+  TValue *o = L->base + narg-1;
+  if (!(o < L->top && tvisnumber(o)))
+    lj_err_argt(L, narg, LUA_TNUMBER);
+  return tvisint(o) ? (int64_t)intV(o) : lj_lib_goint(numV(o));
+}
+
+/* XRAY: gopher-lua OptInt. */
+int64_t lj_lib_optgoint(lua_State *L, int narg, int64_t def)
+{
+  TValue *o = L->base + narg-1;
+  return (o < L->top && !tvisnil(o)) ? lj_lib_checkgoint(L, narg) : def;
+}
+
+/* XRAY: gopher-lua OptString: nil is NULL, a number is refused. */
+GCstr *lj_lib_optgostr(lua_State *L, int narg)
+{
+  TValue *o = L->base + narg-1;
+  if (!(o < L->top) || tvisnil(o)) return NULL;
+  if (!tvisstr(o)) lj_err_argt(L, narg, LUA_TSTRING);
+  return strV(o);
+}
+
+/* XRAY: room for n more values (gopher-lua's registry grows too). */
+void lj_lib_goreserve(lua_State *L, int64_t n)
+{
+  if (n >= 1000000 || !lua_checkstack(L, (int)n))
+    lj_lib_goerror(L, "registry overflow");
+}
+
+/* XRAY: gopher-lua RaiseError: the message at the script's position. */
+void lj_lib_goerrorl(lua_State *L, const char *msg, size_t len)
+{
+  luaL_where(L, 1);
+  lua_pushlstring(L, msg, len);
+  lua_concat(L, 2);
+  lj_err_run(L);
+}
+
+void lj_lib_goerror(lua_State *L, const char *msg)
+{
+  lj_lib_goerrorl(L, msg, strlen(msg));
+}
+
 GCfunc *lj_lib_checkfunc(lua_State *L, int narg)
 {
   TValue *o = L->base + narg-1;

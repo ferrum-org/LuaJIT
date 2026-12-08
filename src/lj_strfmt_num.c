@@ -13,6 +13,7 @@
 #include "lj_buf.h"
 #include "lj_str.h"
 #include "lj_strfmt.h"
+#include "lj_strscan.h"
 
 /* -- Precomputed tables -------------------------------------------------- */
 
@@ -611,10 +612,106 @@ static char *lj_strfmt_wfnum(SBuf *sb, SFormat sf, lua_Number n, char *p)
   return p;
 }
 
+/* XRAY: the prec significant digits of n > 0, correctly rounded, in d;
+** returns n's decimal exponent. */
+static int32_t go_digits(lua_Number n, int32_t prec, char *d)
+{
+  char buf[STRFMT_MAXBUF_NUM], *q, *p = buf;
+  int32_t e = 0, neg;
+  q = lj_strfmt_wfnum(NULL, STRFMT_E | ((prec-1+1) << STRFMT_SH_PREC), n, buf);
+  for (; *p != 'e'; p++) if (*p != '.') *d++ = *p;
+  neg = *++p == '-';
+  for (p++; p < q; p++) e = e*10 + (*p - '0');
+  return neg ? -e : e;
+}
+
+/* XRAY: whether the prec digits d times 10^e read back as n. */
+static int go_reads_back(lua_Number n, const char *d, int32_t prec, int32_t e)
+{
+  char buf[STRFMT_MAXBUF_NUM], *p = buf;
+  TValue t;
+  *p++ = d[0]; *p++ = '.';
+  memcpy(p, d+1, prec-1); p += prec-1;
+  *p++ = 'e';
+  p = lj_strfmt_wint(p, e);
+  *p = '\0';  /* The scanner reads up to a NUL. */
+  return lj_strscan_scan((const uint8_t *)buf, (MSize)(p-buf), &t,
+			 STRSCAN_OPT_TONUM) == STRSCAN_NUM && t.n == n;
+}
+
+/* XRAY: gopher-lua's LNumber.String (fmt.Sprint): an integral number in
+** the int64 range as an integer, else Go's strconv 'g' with the fewest
+** digits that read back as n ("e" form below 1e-4 and from 1e6 on).
+*/
+static char *lj_strfmt_wgonum(lua_Number n, char *p)
+{
+  char d[17];
+  int32_t prec, e, nd, neg = n < 0;
+  TValue bits;
+  if (n != n) { memcpy(p, "NaN", 3); return p+3; }
+  if (n >= -9223372036854775808.0 && n < 9223372036854775808.0 &&
+      (lua_Number)(int64_t)n == n) {
+    int64_t k = (int64_t)n;
+    uint64_t u = neg ? ~(uint64_t)k + 1 : (uint64_t)k;
+    char tmp[20];
+    int32_t i = 0;
+    if (k == (int32_t)k) return lj_strfmt_wint(p, (int32_t)k);
+    do { tmp[i++] = (char)('0' + u % 10); u /= 10; } while (u);
+    if (neg) *p++ = '-';
+    while (i) *p++ = tmp[--i];
+    return p;
+  }
+  if (neg) n = -n;
+  if (n > 1.7976931348623157e308) {
+    memcpy(p, neg ? "-Inf" : "+Inf", 4);
+    return p+4;
+  }
+  if (neg) *p++ = '-';
+  bits.n = n;
+  /* The 15 digits of a normal number, rounded, are its shortest ones
+  ** padded with zeros if any read back. */
+  for (prec = n < 2.2250738585072014e-308 ? 1 : 15; ; prec++) {
+    e = go_digits(n, prec, d);
+    if (prec == 17 || go_reads_back(n, d, prec, e)) break;
+    if (prec == 16 && (bits.u64 & U64x(000fffff,ffffffff)) == 0) {
+      /* At a power of 2 the closer neighbor below may not read back. */
+      char up[16];
+      int32_t i = 15, eu = e;
+      memcpy(up, d, 16);
+      while (i >= 0 && up[i] == '9') up[i--] = '0';
+      if (i < 0) { up[0] = '1'; eu++; } else up[i]++;
+      if (go_reads_back(n, up, 16, eu)) { memcpy(d, up, 16); e = eu; break; }
+    }
+  }
+  for (nd = prec; nd > 1 && d[nd-1] == '0'; nd--) ;
+  if (e < -4 || e >= 6) {
+    *p++ = d[0];
+    if (nd > 1) { *p++ = '.'; memcpy(p, d+1, nd-1); p += nd-1; }
+    *p++ = 'e'; *p++ = e < 0 ? '-' : '+';
+    if (e < 0) e = -e;
+    if (e < 10) *p++ = '0';
+    return lj_strfmt_wint(p, e);
+  }
+  if (e < 0) {  /* 0.000ddd */
+    *p++ = '0'; *p++ = '.';
+    while (++e < 0) *p++ = '0';
+    memcpy(p, d, nd);
+    return p+nd;
+  }
+  /* ddd.ddd: a non-integer, so nd > e+1. */
+  memcpy(p, d, e+1); p += e+1;
+  *p++ = '.';
+  memcpy(p, d+e+1, nd-e-1);
+  return p+nd-e-1;
+}
+
 /* Add formatted floating-point number to buffer. */
 SBuf *lj_strfmt_putfnum(SBuf *sb, SFormat sf, lua_Number n)
 {
-  sb->w = lj_strfmt_wfnum(sb, sf, n, NULL);
+  if (sf == STRFMT_G14)  /* XRAY: every number-to-string conversion. */
+    sb->w = lj_strfmt_wgonum(n, lj_buf_more(sb, STRFMT_MAXBUF_NUM));
+  else
+    sb->w = lj_strfmt_wfnum(sb, sf, n, NULL);
   return sb;
 }
 
@@ -624,7 +721,7 @@ SBuf *lj_strfmt_putfnum(SBuf *sb, SFormat sf, lua_Number n)
 GCstr * LJ_FASTCALL lj_strfmt_num(lua_State *L, cTValue *o)
 {
   char buf[STRFMT_MAXBUF_NUM];
-  MSize len = (MSize)(lj_strfmt_wfnum(NULL, STRFMT_G14, o->n, buf) - buf);
+  MSize len = (MSize)(lj_strfmt_wgonum(o->n, buf) - buf);  /* XRAY */
   return lj_str_new(L, buf, len);
 }
 

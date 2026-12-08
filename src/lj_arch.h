@@ -8,6 +8,11 @@
 
 #include "lua.h"
 
+/* XRAY: interpreter only (Xray turns the JIT off); PROTO_NOTAIL reuses
+** PROTO_NOJIT and tail calls differ from what the recorder expects.
+*/
+#define LUAJIT_DISABLE_JIT
+
 /* -- Target definitions -------------------------------------------------- */
 
 /* Target endianess. */

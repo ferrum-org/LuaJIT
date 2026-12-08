@@ -1495,7 +1495,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  .ffunc_n math_ .. func
   |.endif
   |  .IOS mov RA, BASE
-  |  bl extern func
+  |  bl extern lj_vm_go .. func	// XRAY: Go's math.
   |  .IOS mov BASE, RA
   |.if HFABI
   |  b ->fff_resd
@@ -1511,7 +1511,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  .ffunc_nn math_ .. func
   |.endif
   |  .IOS mov RA, BASE
-  |  bl extern func
+  |  bl extern lj_vm_go .. func	// XRAY: Go's math.
   |  .IOS mov BASE, RA
   |.if HFABI
   |  b ->fff_resd
@@ -1545,7 +1545,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  checktp CARG2, LJ_TISNUM
   |  bhs ->fff_fallback
   |  .IOS mov RA, BASE
-  |  bl extern log
+  |  bl extern lj_vm_golog	// XRAY: Go's math.Log.
   |  .IOS mov BASE, RA
   |.if HFABI
   |  b ->fff_resd
@@ -1599,7 +1599,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.ffunc_d math_frexp
   |  mov CARG1, sp
   |  .IOS mov RA, BASE
-  |  bl extern frexp
+  |  bl extern lj_vm_gofrexp	// XRAY: Go's Frexp.
   |  .IOS mov BASE, RA
   |   ldr CARG3, [sp]
   |   mvn CARG4, #~LJ_TISNUM
@@ -1612,7 +1612,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.ffunc_n math_frexp
   |  mov CARG3, sp
   |  .IOS mov RA, BASE
-  |  bl extern frexp
+  |  bl extern lj_vm_gofrexp	// XRAY: Go's Frexp.
   |  .IOS mov BASE, RA
   |   ldr CARG3, [sp]
   |   mvn CARG4, #~LJ_TISNUM
@@ -1721,7 +1721,8 @@ static void build_subroutines(BuildCtx *ctx)
   |   bhs ->fff_restv
   |  checktp CARG4, LJ_TISNUM
   |  bhs >7
-  |6:
+  |6:  // XRAY: soft-float numbers go to the C code (gopher-lua's).
+  |  b ->fff_fallback
   |  bl extern __aeabi_cdcmple
   |   add RA, RA, #8
   |  mov..fcond CARG1, CARG3
@@ -1737,8 +1738,9 @@ static void build_subroutines(BuildCtx *ctx)
   |.endif
   |.endmacro
   |
-  |  math_minmax math_min, gt, hs
-  |  math_minmax math_max, lt, ls
+  |  // XRAY: v replaces the result if v < result (or >): NaN, tie keep it.
+  |  math_minmax math_min, gt, gt
+  |  math_minmax math_max, lt, mi
   |
   |//-- String library -----------------------------------------------------
   |
@@ -1750,6 +1752,8 @@ static void build_subroutines(BuildCtx *ctx)
   |   bne ->fff_fallback
   |  ldr CARG3, STR:CARG1->len
   |   ldrb CARG1, STR:CARG1[1]		// Access is always ok (NUL at end).
+  |  cmp CARG3, #1			// XRAY: gopher-lua returns every byte.
+  |  bhi ->fff_fallback
   |   mvn CARG2, #~LJ_TISNUM
   |  cmp CARG3, #0
   |  moveq RC, #(0+1)*8
@@ -2411,29 +2415,48 @@ static void build_subroutines(BuildCtx *ctx)
   |  vm_trunc 0
   |
   |  // double lj_vm_mod(double dividend, double divisor);
+  |  // XRAY: gopher-lua's % (Go's math.Mod), lj_vm_gomod.
   |->vm_mod:
   |.if FPU
-  |  // Special calling convention. Also, RC (r11) is not preserved.
-  |  vdiv.f64 d0, d6, d7
+  |  // Special calling convention: d6, d7 in, d6 out; RC is not preserved.
   |   mov RC, lr
-  |  vmov CARG1, CARG2, d0
-  |  bl ->vm_floor_sf
-  |  vmov d0, CARG1, CARG2
-  |  vmul.f64 d0, d0, d7
-  |   mov lr, RC
-  |  vsub.f64 d6, d6, d0
-  |  bx lr
+  |  // XRAY: two int32 integers, the divisor not 0: vm_modi is the exact
+  |  // result; other operands call Go's Mod.
+  |  vcvt.s32.f64 s0, d6
+  |  vcvt.s32.f64 s2, d7
+  |  vcvt.f64.s32 d2, s0
+  |  vcvt.f64.s32 d3, s2
+  |  vcmp.f64 d2, d6
+  |  vmrs
+  |  bne >1
+  |  vcmp.f64 d3, d7
+  |  vmrs
+  |  bne >1
+  |  vmov CARG1, s0
+  |  vmov CARG2, s2
+  |  cmp CARG2, #0
+  |  beq >1
+  |  bl ->vm_modi
+  |  vmov s0, CARG1
+  |  vcvt.f64.s32 d6, s0
+  |  bx RC
+  |1:
+  |.if HFABI
+  |  vmov.f64 d0, d6
+  |  vmov.f64 d1, d7
+  |  bl extern lj_vm_gomod
+  |  vmov.f64 d6, d0
   |.else
-  |  push {r0, r1, r2, r3, r4, lr}
-  |  bl extern __aeabi_ddiv
-  |  bl ->vm_floor_sf
-  |  ldrd CARG34, [sp, #8]
-  |  bl extern __aeabi_dmul
-  |  ldrd CARG34, [sp]
-  |  eor CARG2, CARG2, #0x80000000
-  |  bl extern __aeabi_dadd
-  |  add sp, sp, #20
-  |  pop {pc}
+  |  vmov CARG1, CARG2, d6
+  |  vmov CARG3, CARG4, d7
+  |  bl extern lj_vm_gomod
+  |  vmov d6, CARG1, CARG2
+  |.endif
+  |  bx RC
+  |.else
+  |  push {r4, lr}
+  |  bl extern lj_vm_gomod
+  |  pop {r4, pc}
   |.endif
   |
   |  // int lj_vm_modi(int dividend, int divisor);
@@ -3261,6 +3284,10 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |.endmacro
     |
     |.macro ins_arithpost_fpu, reg
+    |  // XRAY: gopher-lua stores a -0 result as 0 (allocator.LNumber2I).
+    |  vcmpz.f64 reg
+    |  vmrs
+    |  vabseq.f64 reg, reg
     |   ins_next1
     |  add RA, BASE, RA
     |   ins_next2
@@ -3344,6 +3371,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |.endif
     |.if ("fpins" ~= "extern" or HFABI) and FPU
     |  ins_arithpost_fpu d0
+    |.elif FPU
+    |  vmov d0, CARG1, CARG2
+    |  ins_arithpost_fpu d0
     |.else
     |   ins_next1
     |   ins_next2
@@ -3369,7 +3399,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
   case BC_POW:
     |  // NYI: (partial) integer arithmetic.
-    |  ins_arithfp extern, extern pow
+    |  ins_arithfp extern, extern lj_vm_gopow	// XRAY: Go's math.Pow.
     break;
 
   case BC_CAT:
@@ -4130,6 +4160,15 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |   sub NARGS8:RC, NARGS8:RC, #8
     |   add RA, RA, #8
     |  checkfunc CARG4, ->vmeta_callt
+    |  // XRAY: a C function or a PROTO_NOTAIL one is not tail-called: the
+    |  // CALL that follows runs it (see parse_return).
+    |  ldrb CARG1, LFUNC:CARG3->ffid
+    |  cmp CARG1, #0
+    |  bne >6
+    |  ldr CARG1, LFUNC:CARG3->field_pc
+    |  ldrb CARG1, [CARG1, #PC2PROTO(flags)]
+    |  tst CARG1, #PROTO_NOTAIL
+    |  bne >6
     |  ldr PC, [BASE, FRAME_PC]
     |->BC_CALLT2_Z:
     |   mov RB, #0
@@ -4172,6 +4211,9 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     |  tst PC, #FRAME_TYPE
     |  movne CARG4, #0			// Clear ffid if no Lua function below.
     |  b <1
+    |
+    |6:  // XRAY: not tail-called, see above.
+    |  ins_next
     break;
 
   case BC_ITERC:

@@ -47,6 +47,15 @@ LJ_FUNC GCtab *lj_lib_checktab(lua_State *L, int narg);
 LJ_FUNC GCtab *lj_lib_checktabornil(lua_State *L, int narg);
 LJ_FUNC int lj_lib_checkopt(lua_State *L, int narg, int def, const char *lst);
 
+/* XRAY: gopher-lua's argument checks and errors (auxlib.go). */
+LJ_FUNC int64_t lj_lib_goint(lua_Number n);
+LJ_FUNC int64_t lj_lib_checkgoint(lua_State *L, int narg);
+LJ_FUNC int64_t lj_lib_optgoint(lua_State *L, int narg, int64_t def);
+LJ_FUNC GCstr *lj_lib_optgostr(lua_State *L, int narg);
+LJ_FUNC void lj_lib_goreserve(lua_State *L, int64_t n);
+LJ_FUNC_NORET void lj_lib_goerror(lua_State *L, const char *msg);
+LJ_FUNC_NORET void lj_lib_goerrorl(lua_State *L, const char *msg, size_t len);
+
 #if LJ_HASBUFFER
 LJ_FUNC GCstr *lj_lib_checkstrx(lua_State *L, int narg);
 LJ_FUNC int32_t lj_lib_checkintrange(lua_State *L, int narg,

@@ -447,7 +447,7 @@ static int lj_cf_package_require(lua_State *L)
   for (i = 1; ; i++) {
     lua_rawgeti(L, -2, i);  /* get a loader */
     if (lua_isnil(L, -1))
-      luaL_error(L, "module " LUA_QS " not found:%s",
+      luaL_error(L, "module %s not found:%s, ",  /* XRAY: gopher-lua's text. */
 		 name, lua_tostring(L, -2));
     lua_pushstring(L, name);
     lua_call(L, 1, 1);  /* call it */

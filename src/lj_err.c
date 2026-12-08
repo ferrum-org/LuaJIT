@@ -912,7 +912,17 @@ void LJ_FASTCALL lj_err_stkov(lua_State *L)
 {
   if (L->status == LUA_ERRERR)
     lj_err_err(L);
-  lj_debug_addloc(L, err2msg(LJ_ERR_STKOV), L->base-1, NULL);
+  {
+    /* XRAY: gopher-lua's position is the call's: a call that overflowed
+    ** left a dummy frame, its caller's line is the one.
+    */
+    cTValue *frame = L->base-1, *nextframe = NULL;
+    if (frame_gc(frame) == obj2gco(L)) {
+      nextframe = frame;
+      frame = frame_islua(frame) ? frame_prevl(frame) : frame_prevd(frame);
+    }
+    lj_debug_addloc(L, err2msg(LJ_ERR_STKOV), frame, nextframe);
+  }
   lj_err_run(L);
 }
 
@@ -969,6 +979,8 @@ LJ_NOINLINE void lj_err_optype(lua_State *L, cTValue *o, ErrMsg opm)
 {
   const char *tname = lj_typename(o);
   const char *opname = err2msg(opm);
+  if (opm == LJ_ERR_OPCALL) err_msgv(L, LJ_ERR_XCALL);  /* XRAY */
+  if (opm == LJ_ERR_OPLEN) lj_err_undef(L, "__len");  /* XRAY */
   if (curr_funcisL(L)) {
     GCproto *pt = curr_proto(L);
     const BCIns *pc = cframe_Lpc(L) - 1;
@@ -985,8 +997,27 @@ LJ_NOINLINE void lj_err_comp(lua_State *L, cTValue *o1, cTValue *o2)
 {
   const char *t1 = lj_typename(o1);
   const char *t2 = lj_typename(o2);
-  err_msgv(L, t1 == t2 ? LJ_ERR_BADCMPV : LJ_ERR_BADCMPT, t1, t2);
-  /* This assumes the two "boolean" entries are commoned by the C compiler. */
+  err_msgv(L, LJ_ERR_BADCMPT, t1, t2);  /* XRAY: gopher-lua's text. */
+}
+
+/* XRAY: gopher-lua's error for indexing o (no __index) with k. */
+LJ_NOINLINE void lj_err_index(lua_State *L, cTValue *o, cTValue *k)
+{
+  /* The key's text is copied before anything else allocates. */
+  err_msgv(L, LJ_ERR_XINDEX, lj_typename(o), strdata(lj_strfmt_obj(L, k)));
+}
+
+/* XRAY: gopher-lua's error for a missing metamethod (__unm, __len). */
+LJ_NOINLINE void lj_err_undef(lua_State *L, const char *mm)
+{
+  err_msgv(L, LJ_ERR_XUNDEF, mm);
+}
+
+/* XRAY: gopher-lua's error for an arithmetic or concat operation. */
+LJ_NOINLINE void lj_err_arith(lua_State *L, const char *op,
+			      const char *t1, const char *t2)
+{
+  err_msgv(L, LJ_ERR_XARITH, op, t1, t2);
 }
 
 /* Typecheck error for __call. */
@@ -1060,13 +1091,28 @@ LJ_NORET LJ_NOINLINE static void err_argmsg(lua_State *L, int narg,
 					    const char *msg)
 {
   const char *fname = "?";
-  const char *ftype = lj_debug_funcname(L, L->base - 1, &fname);
+  const char *ftype;
+  cTValue *frame = L->base - 1;
+  /* XRAY: like gopher-lua, self is counted, the sandbox's own Lua helpers
+  ** (PROTO_NOTAIL) are transparent: the name is the script's, and a
+  ** function called from C is "(anonymous)".
+  */
+  for (;;) {
+    cTValue *f = frame_isvarg(frame) ? frame_prevd(frame) : frame;
+    GCfunc *fn;
+    if (f <= tvref(L->stack)+LJ_FR2 || !frame_islua(f)) break;
+    fn = frame_func(frame_prevl(f));
+    if (!isluafunc(fn) || !(funcproto(fn)->flags & PROTO_NOTAIL)) break;
+    frame = frame_prevl(f);
+  }
+  ftype = lj_debug_funcname(L, frame, &fname);
   if (narg < 0 && narg > LUA_REGISTRYINDEX)
     narg = (int)(L->top - L->base) + narg + 1;
-  if (ftype && ftype[3] == 'h' && --narg == 0)  /* Check for "method". */
-    msg = lj_strfmt_pushf(L, err2msg(LJ_ERR_BADSELF), fname, msg);
-  else
-    msg = lj_strfmt_pushf(L, err2msg(LJ_ERR_BADARG), narg, fname, msg);
+  if (!ftype && !frame_islua(frame_isvarg(frame) ? frame_prevd(frame) : frame))
+    fname = "(anonymous)";
+  else if (ftype && !strcmp(fname, "(for generator)"))
+    fname = "(anonymous)";  /* A generic for's iterator. */
+  msg = lj_strfmt_pushf(L, err2msg(LJ_ERR_BADARG), narg, fname, msg);
   lj_err_callermsg(L, msg);
 }
 
@@ -1104,7 +1150,7 @@ LJ_NOINLINE void lj_err_argtype(lua_State *L, int narg, const char *xname)
     }
   } else {
     TValue *o = narg < 0 ? L->top + narg : L->base + narg-1;
-    tname = o < L->top ? lj_typename(o) : lj_obj_typename[0];
+    tname = o < L->top ? lj_typename(o) : lj_obj_typename[1];  /* XRAY: nil */
   }
   msg = lj_strfmt_pushf(L, err2msg(LJ_ERR_BADTYPE), xname, tname);
   err_argmsg(L, narg, msg);
@@ -1148,6 +1194,8 @@ LUALIB_API void luaL_where(lua_State *L, int level)
 {
   int size;
   cTValue *frame = lj_debug_frame(L, level, &size);
+  /* XRAY: no such level; gopher-lua still separates its empty position. */
+  if (!frame) { lua_pushliteral(L, " "); return; }
   lj_debug_addloc(L, "", frame, size ? frame+size : NULL);
 }
 

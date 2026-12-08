@@ -178,40 +178,65 @@ SBuf * LJ_FASTCALL lj_buf_putstr_reverse(SBuf *sb, GCstr *s)
   return sb;
 }
 
-SBuf * LJ_FASTCALL lj_buf_putstr_lower(SBuf *sb, GCstr *s)
+/* XRAY: Go's strings.ToLower/ToUpper of a non-ASCII string, set by Xray:
+** returns the mapped text (valid until the next call) and its length.
+*/
+static const char *(*buf_gomapcase)(const char *s, size_t len, int upper,
+				    size_t *outlen);
+
+LUA_API void luaJIT_xray_set_mapcase(const char *(*f)(const char *, size_t,
+						       int, size_t *))
+{
+  buf_gomapcase = f;
+}
+
+static SBuf *buf_putstr_gocase(SBuf *sb, GCstr *s, int upper)
+{
+  size_t outlen;
+  const char *out = buf_gomapcase(strdata(s), s->len, upper, &outlen);
+  return lj_buf_putmem(sb, out, (MSize)outlen);
+}
+
+/* XRAY: ASCII case mapping 8 bytes at a time; a non-ASCII string goes to
+** Go's mapping. from/to: 'A','Z' to lower, 'a','z' to upper.
+*/
+static SBuf *buf_putstr_case(SBuf *sb, GCstr *s, int upper)
 {
   MSize len = s->len;
   char *w = lj_buf_more(sb, len), *e = w+len;
   const char *q = strdata(s);
+  uint64_t from = upper ? 'a' : 'A', to = upper ? 'z' : 'Z';
+  uint64_t ones = U64x(01010101,01010101), high = 0;
+  for (; w+8 <= e; w += 8, q += 8) {
+    uint64_t x, h, ge, gt;
+    memcpy(&x, q, 8);
+    high |= x;
+    h = x & U64x(7f7f7f7f,7f7f7f7f);
+    ge = h + ones*(0x80-from);
+    gt = h + ones*(0x7f-to);
+    x ^= ((ge & ~gt & ~x) & U64x(80808080,80808080)) >> 2;
+    memcpy(w, &x, 8);
+  }
   for (; w < e; w++, q++) {
     uint32_t c = *(unsigned char *)q;
-#if LJ_TARGET_PPC
-    *w = c + ((c >= 'A' && c <= 'Z') << 5);
-#else
-    if (c >= 'A' && c <= 'Z') c += 0x20;
-    *w = c;
-#endif
+    high |= c;
+    if (c >= from && c <= to) c ^= 0x20;
+    *w = (char)c;
   }
+  if ((high & U64x(80808080,80808080)) && buf_gomapcase)
+    return buf_putstr_gocase(sb, s, upper);
   sb->w = w;
   return sb;
 }
 
+SBuf * LJ_FASTCALL lj_buf_putstr_lower(SBuf *sb, GCstr *s)
+{
+  return buf_putstr_case(sb, s, 0);
+}
+
 SBuf * LJ_FASTCALL lj_buf_putstr_upper(SBuf *sb, GCstr *s)
 {
-  MSize len = s->len;
-  char *w = lj_buf_more(sb, len), *e = w+len;
-  const char *q = strdata(s);
-  for (; w < e; w++, q++) {
-    uint32_t c = *(unsigned char *)q;
-#if LJ_TARGET_PPC
-    *w = c - ((c >= 'a' && c <= 'z') << 5);
-#else
-    if (c >= 'a' && c <= 'z') c -= 0x20;
-    *w = c;
-#endif
-  }
-  sb->w = w;
-  return sb;
+  return buf_putstr_case(sb, s, 1);
 }
 
 SBuf *lj_buf_putstr_rep(SBuf *sb, GCstr *s, int32_t rep)

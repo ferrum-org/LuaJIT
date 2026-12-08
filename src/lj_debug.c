@@ -263,6 +263,8 @@ restart:
     BCIns ins = *ip;
     BCOp op = bc_op(ins);
     BCReg ra = bc_a(ins);
+    if (op == BC_CALLT || op == BC_CALLMT)
+      continue;  /* XRAY: gone past it to the plain call (parse_return). */
     if (bcmode_a(op) == BCMbase) {
       if (slot >= ra && (op != BC_KNIL || slot <= bc_d(ins)))
 	return NULL;
@@ -360,18 +362,26 @@ void lj_debug_shortname(char *out, GCstr *str, BCLine line)
 void lj_debug_addloc(lua_State *L, const char *msg,
 		     cTValue *frame, cTValue *nextframe)
 {
-  if (frame) {
+  /* XRAY: gopher-lua's position: the nearest caller that is a script
+  ** ("@" chunk name, printed in full); C functions and the sandbox's
+  ** Lua helpers are skipped. Not past the dummy frame of a bad call.
+  */
+  cTValue *bot = tvref(L->stack)+LJ_FR2;
+  if (!frame) frame = nextframe = L->base-1;
+  if (frame_gc(frame) == obj2gco(L)) frame = NULL;
+  while (frame && frame > bot) {
     GCfunc *fn = frame_func(frame);
-    if (isluafunc(fn)) {
+    if (frame_gc(frame) != obj2gco(L) && isluafunc(fn) &&
+	*strdata(proto_chunkname(funcproto(fn))) == '@') {
       BCLine line = debug_frameline(L, fn, nextframe);
       if (line >= 0) {
-	GCproto *pt = funcproto(fn);
-	char buf[LUA_IDSIZE];
-	lj_debug_shortname(buf, proto_chunkname(pt), pt->firstline);
-	lj_strfmt_pushf(L, "%s:%d: %s", buf, line, msg);
+	lj_strfmt_pushf(L, "%s:%d: %s",
+			strdata(proto_chunkname(funcproto(fn)))+1, line, msg);
 	return;
       }
     }
+    nextframe = frame;
+    frame = frame_islua(frame) ? frame_prevl(frame) : frame_prevd(frame);
   }
   lj_strfmt_pushf(L, "%s", msg);
 }

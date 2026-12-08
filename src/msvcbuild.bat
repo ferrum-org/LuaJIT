@@ -44,12 +44,14 @@ if exist minilua.exe.manifest^
   %LJMT% -manifest minilua.exe.manifest -outputresource:minilua.exe
 @endlocal
 
-@set DASMFLAGS=-D WIN -D JIT -D FFI -D ENDIAN_LE -D FPU -D P64
+@rem XRAY: no -D JIT, lj_arch.h disables the JIT (XRAY-PATCH.md 3).
+@set DASMFLAGS=-D WIN -D FFI -D ENDIAN_LE -D FPU -D P64
 @set LJARCH=x64
 @minilua
 @if errorlevel 8 goto :NO32
 @set DASC=vm_x86.dasc
-@set DASMFLAGS=-D WIN -D JIT -D FFI -D ENDIAN_LE -D FPU
+@rem XRAY: no -D JIT, lj_arch.h disables the JIT (XRAY-PATCH.md 3).
+@set DASMFLAGS=-D WIN -D FFI -D ENDIAN_LE -D FPU
 @set LJARCH=x86
 @set LJCOMPILE=%LJCOMPILE% /arch:SSE2
 @goto :DA

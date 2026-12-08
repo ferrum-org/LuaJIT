@@ -285,6 +285,12 @@ LJLIB_CF(os_setlocale)
 
 /* ------------------------------------------------------------------------ */
 
+/* XRAY: the clock behind Xray's os.time (Go's time.Now().Unix()). */
+LUA_API int64_t luaJIT_xray_time(void)
+{
+  return (int64_t)time(NULL);
+}
+
 #include "lj_libdef.h"
 
 LUALIB_API int luaopen_os(lua_State *L)

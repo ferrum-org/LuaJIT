@@ -149,7 +149,7 @@ cTValue *lj_meta_tget(lua_State *L, cTValue *o, cTValue *k)
 	  !(mo = lj_meta_fast(L, tabref(t->metatable), MM_index)))
 	return tv;
     } else if (tvisnil(mo = lj_meta_lookup(L, o, MM_index))) {
-      lj_err_optype(L, o, LJ_ERR_OPINDEX);
+      lj_err_index(L, o, k);  /* XRAY */
       return NULL;  /* unreachable */
     }
     if (tvisfunc(mo)) {
@@ -187,7 +187,7 @@ TValue *lj_meta_tset(lua_State *L, cTValue *o, cTValue *k)
 	return lj_tab_newkey(L, t, k);
       }
     } else if (tvisnil(mo = lj_meta_lookup(L, o, MM_newindex))) {
-      lj_err_optype(L, o, LJ_ERR_OPINDEX);
+      lj_err_index(L, o, k);  /* XRAY */
       return NULL;  /* unreachable */
     }
     if (tvisfunc(mo)) {
@@ -223,15 +223,23 @@ TValue *lj_meta_arith(lua_State *L, TValue *ra, cTValue *rb, cTValue *rc,
   cTValue *b, *c;
   if ((b = str2num(rb, &tempb)) != NULL &&
       (c = str2num(rc, &tempc)) != NULL) {  /* Try coercion first. */
-    setnumV(ra, lj_vm_foldarith(numV(b), numV(c), (int)mm-MM_add));
+    lua_Number n = lj_vm_foldarith(numV(b), numV(c), (int)mm-MM_add);
+    /* XRAY: gopher-lua stores a -0 result of two numbers as 0 (the VMs
+    ** do so on their own paths; DUALNUM mixes of int and double get here).
+    */
+    if (mm != MM_unm && tvisnumber(rb) && tvisnumber(rc) && n == 0) n = 0;
+    setnumV(ra, n);
     return NULL;
   } else {
     cTValue *mo = lj_meta_lookup(L, rb, mm);
     if (tvisnil(mo)) {
       mo = lj_meta_lookup(L, rc, mm);
       if (tvisnil(mo)) {
-	if (str2num(rb, &tempb) == NULL) rc = rb;
-	lj_err_optype(L, rc, LJ_ERR_OPARITH);
+	/* XRAY: gopher-lua's texts; numeric strings count as numbers. */
+	if (mm == MM_unm) lj_err_undef(L, "__unm");
+	lj_err_arith(L, strdata(mmname_str(G(L), mm)) + 2,
+		     str2num(rb, &tempb) ? "number" : lj_typename(rb),
+		     str2num(rc, &tempc) ? "number" : lj_typename(rc));
 	return NULL;  /* unreachable */
       }
     }
@@ -321,8 +329,8 @@ TValue *lj_meta_cat(lua_State *L, TValue *top, int left)
       if (tvisnil(mo)) {
 	mo = lj_meta_lookup(L, top, MM_concat);
 	if (tvisnil(mo)) {
-	  if (tvisstr(top-1) || tvisnumber(top-1)) top++;
-	  lj_err_optype(L, top-1, LJ_ERR_OPCAT);
+	  /* XRAY: gopher-lua's text. */
+	  lj_err_arith(L, "concat", lj_typename(top-1), lj_typename(top));
 	  return NULL;  /* unreachable */
 	}
       }
@@ -528,9 +536,10 @@ void lj_meta_call(lua_State *L, TValue *func, TValue *top)
 /* Helper for FORI. Coercion. */
 void LJ_FASTCALL lj_meta_for(lua_State *L, TValue *o)
 {
-  if (!lj_strscan_numberobj(o)) lj_err_msg(L, LJ_ERR_FORINIT);
-  if (!lj_strscan_numberobj(o+1)) lj_err_msg(L, LJ_ERR_FORLIM);
-  if (!lj_strscan_numberobj(o+2)) lj_err_msg(L, LJ_ERR_FORSTEP);
+  /* XRAY: like gopher-lua, no strings; init and step are checked first. */
+  if (!tvisnumber(o)) lj_err_msg(L, LJ_ERR_FORINIT);
+  if (!tvisnumber(o+2)) lj_err_msg(L, LJ_ERR_FORSTEP);
+  if (!tvisnumber(o+1)) lj_err_msg(L, LJ_ERR_FORLIM);
   if (LJ_DUALNUM) {
     /* Ensure all slots are integers or all slots are numbers. */
     int32_t k[3];

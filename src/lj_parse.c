@@ -1680,6 +1680,11 @@ static void fs_fixup_ret(FuncState *fs)
       case BC_RETM: case BC_RET: case BC_RET0: case BC_RET1:
 	offset = bcemit_INS(fs, ins);  /* Copy original instruction. */
 	fs->bcbase[offset].line = fs->bcbase[pc].line;
+	if (bc_op(ins) == BC_CALLMT || bc_op(ins) == BC_CALLT) {
+	  /* XRAY: and the plain call after it (see parse_return). */
+	  BCPos call = bcemit_INS(fs, fs->bcbase[pc+1].ins);
+	  fs->bcbase[call].line = fs->bcbase[pc+1].line;
+	}
 	offset = offset-(pc+1)+BCBIAS_J;
 	if (offset > BCMAX_D)
 	  err_syntax(fs->ls, LJ_ERR_XFIXUP);
@@ -1721,6 +1726,7 @@ static GCproto *fs_finish(LexState *ls, BCLine line)
   pt->sizept = (MSize)sizept;
   pt->trace = 0;
   pt->flags = (uint8_t)(fs->flags & ~(PROTO_HAS_RETURN|PROTO_FIXUP_RETURN));
+  if (*strdata(ls->chunkname) == '=') pt->flags |= PROTO_NOTAIL;  /* XRAY */
   pt->numparams = fs->numparams;
   pt->framesize = fs->framesize;
   setgcref(pt->chunkname, obj2gco(ls->chunkname));
@@ -2215,6 +2221,16 @@ static void expr_simple(LexState *ls, ExpDesc *v, int eflags)
   case TK_number:
     expr_init(v, (LJ_HASFFI && tviscdata(&ls->tokval)) ? VKCDATA : VKNUM, 0);
     copyTV(ls->L, &v->u.nval, &ls->tokval);
+    if (tvisnan(&v->u.nval)) {
+      /* XRAY: gopher-lua reads an unreadable number as NaN; no NaN
+      ** constant exists, so compute 0/0.
+      */
+      ExpDesc zero;
+      expr_init(&zero, VKNUM, 0);
+      setnumV(&zero.u.nval, 0);
+      setnumV(&v->u.nval, 0);
+      bcemit_arith(ls->fs, OPR_DIV, v, &zero);
+    }
     break;
   case TK_string:
     expr_init(v, VKSTR, 0);
@@ -2674,11 +2690,20 @@ static void parse_return(LexState *ls, int eflags)
 #ifdef LUAJIT_DISABLE_TAILCALL
 	goto notailcall;
 #else
-	BCIns *ip = bcptr(fs, &e);
+	BCIns *ip = bcptr(fs, &e), call = *ip;
 	/* It doesn't pay off to add BC_VARGT just for 'return ...'. */
 	if (bc_op(*ip) == BC_VARG) goto notailcall;
+	/* XRAY: like gopher-lua, only a script function is tail-called. The
+	** VM goes on past CALLT for any other (C functions, PROTO_NOTAIL):
+	** the plain call and return that follow keep the caller's frame.
+	*/
 	fs->pc--;
-	ins = BCINS_AD(bc_op(*ip)-BC_CALL+BC_CALLT, bc_a(*ip), bc_c(*ip));
+	if (fs->flags & PROTO_CHILD)
+	  bcemit_AJ(fs, BC_UCLO, 0, 0);
+	bcemit_INS(fs, BCINS_AD(bc_op(call)-BC_CALL+BC_CALLT, bc_a(call), bc_c(call)));
+	setbc_b(&call, 0);
+	bcemit_INS(fs, call);
+	ins = BCINS_AD(BC_RETM, fs->nactvar, e.u.s.aux - fs->nactvar);
 #endif
       } else {  /* Can return the result from any register. */
 	ins = BCINS_AD(BC_RET1, expr_toanyreg(fs, &e), 2);

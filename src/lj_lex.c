@@ -92,54 +92,42 @@ static void lex_newline(LexState *ls)
 /* -- Scanner for terminals ----------------------------------------------- */
 
 /* Parse a number literal. */
-static void lex_number(LexState *ls, TValue *tv)
+static void lex_number(LexState *ls, TValue *tv, LexChar ch)
 {
-  StrScanFmt fmt;
-  LexChar c, xp = 'e';
-  lj_assertLS(lj_char_isdigit(ls->c), "bad usage");
-  if ((c = ls->c) == '0') {
-    lex_save(ls, c);
-    do { c = lex_next(ls); } while (c == '_');
-    if ((c | 0x20) == 'x') xp = 'p';
-  }
-  while (lj_char_isident(ls->c) || ls->c == '.' ||
-	 ((ls->c == '-' || ls->c == '+') && (c | 0x20) == xp)) {
-    if (LJ_LIKELY(ls->c != '_')) {
-      c = ls->c;
-      lex_save(ls, ls->c);
+  /* XRAY: gopher-lua's scanNumber; ch is consumed already. "0x" takes hex
+  ** digits only, a leading "0" before a digit is dropped, the text's value
+  ** is parseNumber's (NaN if none).
+  */
+  if (ch == '0' && (ls->c == 'x' || ls->c == 'X')) {
+    int any = 0;
+    lex_save(ls, '0');
+    lex_savenext(ls);
+    while (ls->c != LEX_EOF && lj_char_isxdigit(ls->c)) { lex_savenext(ls); any = 1; }
+    if (!any) lj_lex_error(ls, TK_number, LJ_ERR_XNUMBER);
+  } else {
+    if (ch == '0' && ls->c != '.' && lj_char_isdigit(ls->c)) {
+      ch = ls->c;
+      lex_next(ls);
     }
-    lex_next(ls);
+    lex_save(ls, ch);
+    while (lj_char_isdigit(ls->c)) lex_savenext(ls);
+    if (ls->c == '.') {
+      lex_savenext(ls);
+      while (lj_char_isdigit(ls->c)) lex_savenext(ls);
+    }
+    if (ls->c == 'e' || ls->c == 'E') {
+      lex_savenext(ls);
+      if (ls->c == '-' || ls->c == '+') lex_savenext(ls);
+      /* gopher-lua takes the next character, whatever it is. */
+      if (ls->c == LEX_EOF) lex_save(ls, 0xff);
+      else if (lex_iseol(ls)) { lex_save(ls, '\n'); lex_newline(ls); }
+      else lex_savenext(ls);
+      while (lj_char_isdigit(ls->c)) lex_savenext(ls);
+    }
   }
   lex_save(ls, '\0');
-  fmt = lj_strscan_scan((const uint8_t *)ls->sb.b, sbuflen(&ls->sb)-1, tv,
-	  (LJ_DUALNUM ? STRSCAN_OPT_TOINT : STRSCAN_OPT_TONUM) |
-	  (LJ_HASFFI ? (STRSCAN_OPT_LL|STRSCAN_OPT_IMAG) : 0));
-  if (LJ_DUALNUM && fmt == STRSCAN_INT) {
-    setitype(tv, LJ_TISNUM);
-  } else if (fmt == STRSCAN_NUM) {
-    /* Already in correct format. */
-#if LJ_HASFFI
-  } else if (fmt != STRSCAN_ERROR) {
-    lua_State *L = ls->L;
-    GCcdata *cd;
-    lj_assertLS(fmt == STRSCAN_I64 || fmt == STRSCAN_U64 || fmt == STRSCAN_IMAG,
-		"unexpected number format %d", fmt);
-    ctype_loadffi(L);
-    if (fmt == STRSCAN_IMAG) {
-      cd = lj_cdata_new_(L, CTID_COMPLEX_DOUBLE, 2*sizeof(double));
-      ((double *)cdataptr(cd))[0] = 0;
-      ((double *)cdataptr(cd))[1] = numV(tv);
-    } else {
-      cd = lj_cdata_new_(L, fmt==STRSCAN_I64 ? CTID_INT64 : CTID_UINT64, 8);
-      *(uint64_t *)cdataptr(cd) = tv->u64;
-    }
-    lj_parse_keepcdata(ls, tv, cd);
-#endif
-  } else {
-    lj_assertLS(fmt == STRSCAN_ERROR,
-		"unexpected number format %d", fmt);
-    lj_lex_error(ls, TK_number, LJ_ERR_XNUMBER);
-  }
+  if (!lj_strscan_go(ls->sb.b, sbuflen(&ls->sb)-1, tv))
+    setnanV(tv);
 }
 
 /* Skip equal signs for "[=...=[" and "]=...=]" and return their count. */
@@ -202,7 +190,7 @@ static void lex_string(LexState *ls, TValue *tv)
     case '\r':
       lj_lex_error(ls, TK_string, LJ_ERR_XSTR);
       continue;
-    case '\\': {
+    case '\\': {  /* XRAY: gopher-lua's scanEscape. */
       LexChar c = lex_next(ls);  /* Skip the '\\'. */
       switch (c) {
       case 'a': c = '\a'; break;
@@ -212,70 +200,19 @@ static void lex_string(LexState *ls, TValue *tv)
       case 'r': c = '\r'; break;
       case 't': c = '\t'; break;
       case 'v': c = '\v'; break;
-      case 'x':  /* Hexadecimal escape '\xXX'. */
-	c = (lex_next(ls) & 15u) << 4;
-	if (!lj_char_isdigit(ls->c)) {
-	  if (!lj_char_isxdigit(ls->c)) goto err_xesc;
-	  c += 9 << 4;
-	}
-	c += (lex_next(ls) & 15u);
-	if (!lj_char_isdigit(ls->c)) {
-	  if (!lj_char_isxdigit(ls->c)) goto err_xesc;
-	  c += 9;
-	}
-	break;
-      case 'u':  /* Unicode escape '\u{XX...}'. */
-	if (lex_next(ls) != '{') goto err_xesc;
-	lex_next(ls);
-	c = 0;
-	do {
-	  c = (c << 4) | (ls->c & 15u);
-	  if (!lj_char_isdigit(ls->c)) {
-	    if (!lj_char_isxdigit(ls->c)) goto err_xesc;
-	    c += 9;
-	  }
-	  if (c >= 0x110000) goto err_xesc;  /* Out of Unicode range. */
-	} while (lex_next(ls) != '}');
-	if (c < 0x800) {
-	  if (c < 0x80) break;
-	  lex_save(ls, 0xc0 | (c >> 6));
-	} else {
-	  if (c >= 0x10000) {
-	    lex_save(ls, 0xf0 | (c >> 18));
-	    lex_save(ls, 0x80 | ((c >> 12) & 0x3f));
-	  } else {
-	    if (c >= 0xd800 && c < 0xe000) goto err_xesc;  /* No surrogates. */
-	    lex_save(ls, 0xe0 | (c >> 12));
-	  }
-	  lex_save(ls, 0x80 | ((c >> 6) & 0x3f));
-	}
-	c = 0x80 | (c & 0x3f);
-	break;
-      case 'z':  /* Skip whitespace. */
-	lex_next(ls);
-	while (lj_char_isspace(ls->c))
-	  if (lex_iseol(ls)) lex_newline(ls); else lex_next(ls);
-	continue;
       case '\n': case '\r': lex_save(ls, '\n'); lex_newline(ls); continue;
-      case '\\': case '\"': case '\'': break;
-      case LEX_EOF: continue;
+      case LEX_EOF: lex_save(ls, 0xff); continue;
       default:
-	if (!lj_char_isdigit(c))
-	  goto err_xesc;
-	c -= '0';  /* Decimal escape '\ddd'. */
-	if (lj_char_isdigit(lex_next(ls))) {
-	  c = c*10 + (ls->c - '0');
-	  if (lj_char_isdigit(lex_next(ls))) {
+	if (lj_char_isdigit(c)) {  /* Up to three decimal digits, a byte. */
+	  int i;
+	  c -= '0';
+	  for (i = 0; i < 2 && lj_char_isdigit(lex_next(ls)); i++)
 	    c = c*10 + (ls->c - '0');
-	    if (c > 255) {
-	    err_xesc:
-	      lj_lex_error(ls, TK_string, LJ_ERR_XESC);
-	    }
-	    lex_next(ls);
-	  }
+	  if (i == 2) lex_next(ls);
+	  lex_save(ls, (char)c);
+	  continue;
 	}
-	lex_save(ls, c);
-	continue;
+	break;  /* Any other character stands for itself. */
       }
       lex_save(ls, c);
       lex_next(ls);
@@ -298,16 +235,19 @@ static LexToken lex_scan(LexState *ls, TValue *tv)
 {
   lj_buf_reset(&ls->sb);
   for (;;) {
-    if (lj_char_isident(ls->c)) {
+    /* XRAY: gopher-lua's identifiers are ASCII. */
+    if (ls->c < 0x80 && lj_char_isident(ls->c)) {
       GCstr *s;
       if (lj_char_isdigit(ls->c)) {  /* Numeric literal. */
-	lex_number(ls, tv);
+	LexChar ch = ls->c;
+	lex_next(ls);
+	lex_number(ls, tv, ch);
 	return TK_number;
       }
       /* Identifier or reserved word. */
       do {
 	lex_savenext(ls);
-      } while (lj_char_isident(ls->c));
+      } while (ls->c < 0x80 && lj_char_isident(ls->c));
       s = lj_parse_keepstr(ls, ls->sb.b, sbuflen(&ls->sb));
       setstrV(ls->L, tv, s);
       if (s->reserved > 0)  /* Reserved word? */
@@ -321,15 +261,11 @@ static LexToken lex_scan(LexState *ls, TValue *tv)
       continue;
     case ' ':
     case '\t':
-    case '\v':
-    case '\f':
       lex_next(ls);
       continue;
     case '-':
       lex_next(ls);
-      if (ls->c != '-') {
-	if (ls->c != '>') return '-'; else { lex_next(ls); return TK_arrow; }
-      }
+      if (ls->c != '-') return '-';  /* XRAY: no "->". */
       lex_next(ls);
       if (ls->c == '[') {  /* Long comment "--[=*[...]=*]". */
 	int sep = lex_skipeq(ls);
@@ -359,43 +295,26 @@ static LexToken lex_scan(LexState *ls, TValue *tv)
     case '=':
       lex_next(ls);
       if (ls->c != '=') return '='; else { lex_next(ls); return TK_eq; }
+    /* XRAY: gopher-lua's operators only (no bit, "!", "?" or "&&"). */
     case '<':
       lex_next(ls);
       if (ls->c == '=') { lex_next(ls); return TK_le; }
-      if (ls->c == '<') { lex_next(ls); return TK_shl; }
       return '<';
     case '>':
       lex_next(ls);
       if (ls->c == '=') { lex_next(ls); return TK_ge; }
-      if (ls->c == '>') { lex_next(ls); return TK_shr; }
       return '>';
     case '~':
       lex_next(ls);
       if (ls->c == '=') { lex_next(ls); return TK_ne; }
-      if (ls->c == '>') {
-	lex_next(ls);
-	if (ls->c != '>') lj_lex_error(ls, '~', LJ_ERR_XSYMBOL);
-	lex_next(ls);
-	return TK_sar;
-      }
-      return '~';
-    case '!':
-      lex_next(ls);
-      if (ls->c != '=') return '!'; else { lex_next(ls); return TK_ne_; }
+      lj_lex_error(ls, '~', LJ_ERR_XSYMBOL);
+      continue;
     case ':':
       lex_next(ls);
       if (ls->c != ':') return ':'; else { lex_next(ls); return TK_label; }
-    case '?':
-      lex_next(ls);
-      if (ls->c == '.') { lex_next(ls); return TK_nav; }
-      if (ls->c == '?') { lex_next(ls); return TK_coal; }
-      return '?';
-    case '&':
-      lex_next(ls);
-      if (ls->c != '&') return '&'; else { lex_next(ls); return TK_and_; }
-    case '|':
-      lex_next(ls);
-      if (ls->c != '|') return '|'; else { lex_next(ls); return TK_or_; }
+    case '\v': case '\f': case '!': case '?': case '&': case '|':
+      lj_lex_error(ls, 0, LJ_ERR_XSYMBOL);
+      continue;
     case '"':
     case '\'':
       lex_string(ls, tv);
@@ -411,7 +330,8 @@ static LexToken lex_scan(LexState *ls, TValue *tv)
       } else if (!lj_char_isdigit(ls->c)) {
 	return '.';
       } else {
-	lex_number(ls, tv);
+	lj_buf_reset(&ls->sb);
+	lex_number(ls, tv, '.');
 	return TK_number;
       }
     case LEX_EOF:
@@ -430,7 +350,6 @@ static LexToken lex_scan(LexState *ls, TValue *tv)
 /* Setup lexer state. */
 int lj_lex_setup(lua_State *L, LexState *ls)
 {
-  int header = 0;
   ls->L = L;
   ls->fs = NULL;
   ls->pe = ls->p = NULL;
@@ -446,34 +365,8 @@ int lj_lex_setup(lua_State *L, LexState *ls)
   ls->endmark = 0;
   ls->fr2 = LJ_FR2;  /* Generate native bytecode by default. */
   lex_next(ls);  /* Read-ahead first char. */
-  if (ls->c == 0xef && ls->p + 2 <= ls->pe && (uint8_t)ls->p[0] == 0xbb &&
-      (uint8_t)ls->p[1] == 0xbf) {  /* Skip UTF-8 BOM (if buffered). */
-    ls->p += 2;
-    lex_next(ls);
-    header = 1;
-  }
-  if (ls->c == '#') {  /* Skip POSIX #! header line. */
-    do {
-      lex_next(ls);
-      if (ls->c == LEX_EOF) return 0;
-    } while (!lex_iseol(ls));
-    lex_newline(ls);
-    header = 1;
-  }
-  if (ls->c == LUA_SIGNATURE[0]) {  /* Bytecode dump. */
-    if (header) {
-      /*
-      ** Loading bytecode with an extra header is disabled for security
-      ** reasons. This may circumvent the usual check for bytecode vs.
-      ** Lua code by looking at the first char. Since this is a potential
-      ** security violation no attempt is made to echo the chunkname either.
-      */
-      setstrV(L, L->top++, lj_err_str(L, LJ_ERR_BCBAD));
-      lj_err_throw(L, LUA_ERRSYNTAX);
-    }
-    return 1;
-  }
-  return 0;
+  /* XRAY: like gopher-lua, no UTF-8 BOM or "#!" line is skipped. */
+  return ls->c == LUA_SIGNATURE[0];  /* Bytecode dump? */
 }
 
 /* Cleanup lexer state. */

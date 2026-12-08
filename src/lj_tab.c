@@ -621,7 +621,8 @@ int lj_tab_next(GCtab *t, cTValue *key, TValue *o)
       return 1;
     }
   }
-  return (int32_t)idx < 0 ? -1 : 0;  /* Invalid key or end of traversal. */
+  /* XRAY: an unknown key ends the traversal, like gopher-lua's next. */
+  return 0;
 }
 
 /* -- Table length calculation -------------------------------------------- */

@@ -28,6 +28,11 @@ ERRDEF(BADOPRT,	"attempt to %s %s " LUA_QS " (a %s value)")
 ERRDEF(BADOPRV,	"attempt to %s a %s value")
 ERRDEF(BADCMPT,	"attempt to compare %s with %s")
 ERRDEF(BADCMPV,	"attempt to compare two %s values")
+/* XRAY: gopher-lua's runtime errors. */
+ERRDEF(XCALL,	"attempt to call a non-function object")
+ERRDEF(XINDEX,	"attempt to index a non-table object(%s) with key '%s'")
+ERRDEF(XARITH,	"cannot perform %s operation between %s and %s")
+ERRDEF(XUNDEF,	"%s undefined")
 ERRDEF(GETLOOP,	"loop in gettable")
 ERRDEF(SETLOOP,	"loop in settable")
 ERRDEF(OPCALL,	"call")
@@ -38,7 +43,7 @@ ERRDEF(OPLEN,	"get length of")
 
 /* Type checks. */
 ERRDEF(BADSELF,	"calling " LUA_QS " on bad self (%s)")
-ERRDEF(BADARG,	"bad argument #%d to " LUA_QS " (%s)")
+ERRDEF(BADARG,	"bad argument #%d to %s (%s)")  /* XRAY: no quotes. */
 ERRDEF(BADTYPE,	"%s expected, got %s")
 ERRDEF(BADVAL,	"invalid value")
 ERRDEF(NOVAL,	"value expected")
@@ -48,9 +53,9 @@ ERRDEF(NOLFUNC,	"Lua function expected")
 ERRDEF(NOFUNCL,	"function or level expected")
 ERRDEF(NOSFT,	"string/function/table expected")
 ERRDEF(NOPROXY,	"boolean or proxy expected")
-ERRDEF(FORINIT,	LUA_QL("for") " initial value must be a number")
-ERRDEF(FORLIM,	LUA_QL("for") " limit must be a number")
-ERRDEF(FORSTEP,	LUA_QL("for") " step must be a number")
+ERRDEF(FORINIT,	"for statement init must be a number")  /* XRAY */
+ERRDEF(FORLIM,	"for statement limit must be a number")  /* XRAY */
+ERRDEF(FORSTEP,	"for statement step must be a number")  /* XRAY */
 
 /* C API checks. */
 ERRDEF(NOENV,	"no calling environment")
@@ -81,7 +86,7 @@ ERRDEF(CODEAD,	"cannot resume dead coroutine")
 ERRDEF(COSUSP,	"cannot resume non-suspended coroutine")
 ERRDEF(PRNGSD,	"PRNG seeding failed")
 ERRDEF(TABINS,	"wrong number of arguments to " LUA_QL("insert"))
-ERRDEF(TABCAT,	"invalid value (%s) at index %d in table for " LUA_QL("concat"))
+ERRDEF(TABCAT,	"invalid value (%s) at index %d in table for concat")  /* XRAY */
 ERRDEF(TABSORT,	"invalid order function for sorting")
 ERRDEF(IOCLFL,	"attempt to use a closed file")
 ERRDEF(IOSTDCL,	"standard file is closed")
