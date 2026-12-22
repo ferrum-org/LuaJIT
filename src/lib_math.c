@@ -54,7 +54,7 @@ LJLIB_ASM_(math_modf)
 LJLIB_ASM(math_log)		LJLIB_REC(math_log)
 {
   /* XRAY: gopher-lua's math.log takes no base. */
-  setnumV(L->base-1-LJ_FR2, lj_vm_golog(lj_lib_checknum(L, 1)));
+  setnumV(L->base-1-LJ_FR2, log(lj_lib_checknum(L, 1)));
   return FFH_RES(1);
 }
 

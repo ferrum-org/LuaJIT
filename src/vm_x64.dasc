@@ -1804,14 +1804,14 @@ static void build_subroutines(BuildCtx *ctx)
   |  checknumtp [BASE], ->fff_fallback
   |  movsd xmm0, qword [BASE]
   |  mov RB, BASE
-  |  call extern lj_vm_golog	// XRAY: Go's math.Log.
+  |  call extern log
   |  mov BASE, RB
   |  jmp ->fff_resxmm0
   |
   |.macro math_extern, func
   |  .ffunc_n math_ .. func
   |  mov RB, BASE
-  |  call extern lj_vm_go .. func	// XRAY: Go's math.
+  |  call extern func
   |  mov BASE, RB
   |  jmp ->fff_resxmm0
   |.endmacro
@@ -1819,7 +1819,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.macro math_extern2, func
   |  .ffunc_nn math_ .. func
   |  mov RB, BASE
-  |  call extern lj_vm_go .. func	// XRAY: Go's math.
+  |  call extern func
   |  mov BASE, RB
   |  jmp ->fff_resxmm0
   |.endmacro
@@ -1857,7 +1857,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.else
   |  lea CARG1, TMP1
   |.endif
-  |  call extern lj_vm_gofrexp	// XRAY: Go's Frexp.
+  |  call extern lj_vm_gofrexp	// XRAY: exponent 0 for inf, NaN.
   |  mov BASE, RB
   |  mov RBd, TMP1d
   |  mov PC, [BASE-8]
@@ -3524,7 +3524,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
   case BC_POW:
     |  ins_arithpre movsd, xmm1
     |  mov RB, BASE
-    |  call extern lj_vm_gopow		// XRAY: Go's math.Pow.
+    |  call extern pow
     |  movzx RAd, PC_RA
     |  mov BASE, RB
     |  ins_arithpost

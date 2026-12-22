@@ -1495,7 +1495,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  .ffunc_n math_ .. func
   |.endif
   |  .IOS mov RA, BASE
-  |  bl extern lj_vm_go .. func	// XRAY: Go's math.
+  |  bl extern func
   |  .IOS mov BASE, RA
   |.if HFABI
   |  b ->fff_resd
@@ -1511,7 +1511,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  .ffunc_nn math_ .. func
   |.endif
   |  .IOS mov RA, BASE
-  |  bl extern lj_vm_go .. func	// XRAY: Go's math.
+  |  bl extern func
   |  .IOS mov BASE, RA
   |.if HFABI
   |  b ->fff_resd
@@ -1545,7 +1545,7 @@ static void build_subroutines(BuildCtx *ctx)
   |  checktp CARG2, LJ_TISNUM
   |  bhs ->fff_fallback
   |  .IOS mov RA, BASE
-  |  bl extern lj_vm_golog	// XRAY: Go's math.Log.
+  |  bl extern log
   |  .IOS mov BASE, RA
   |.if HFABI
   |  b ->fff_resd
@@ -1599,7 +1599,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.ffunc_d math_frexp
   |  mov CARG1, sp
   |  .IOS mov RA, BASE
-  |  bl extern lj_vm_gofrexp	// XRAY: Go's Frexp.
+  |  bl extern lj_vm_gofrexp	// XRAY: exponent 0 for inf, NaN.
   |  .IOS mov BASE, RA
   |   ldr CARG3, [sp]
   |   mvn CARG4, #~LJ_TISNUM
@@ -1612,7 +1612,7 @@ static void build_subroutines(BuildCtx *ctx)
   |.ffunc_n math_frexp
   |  mov CARG3, sp
   |  .IOS mov RA, BASE
-  |  bl extern lj_vm_gofrexp	// XRAY: Go's Frexp.
+  |  bl extern lj_vm_gofrexp	// XRAY: exponent 0 for inf, NaN.
   |  .IOS mov BASE, RA
   |   ldr CARG3, [sp]
   |   mvn CARG4, #~LJ_TISNUM
@@ -3399,7 +3399,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
     break;
   case BC_POW:
     |  // NYI: (partial) integer arithmetic.
-    |  ins_arithfp extern, extern lj_vm_gopow	// XRAY: Go's math.Pow.
+    |  ins_arithfp extern, extern pow
     break;
 
   case BC_CAT:

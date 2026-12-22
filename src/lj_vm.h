@@ -38,25 +38,8 @@ LJ_ASMF int lj_vm_cpuid(uint32_t f, uint32_t res[4]);
 void lj_vm_cachesync(void *start, void *end);
 #endif
 LJ_ASMF LJ_CONSTF double lj_vm_foldarith(double x, double y, int op);
-LJ_ASMF double lj_vm_gopow(double x, double y);  /* XRAY */
 LJ_ASMF double lj_vm_gomod(double x, double y);  /* XRAY */
-/* XRAY: Go's math for math.* (the VM calls lj_vm_go<name>). */
-LJ_ASMF double lj_vm_golog(double x);
-LJ_ASMF double lj_vm_goexp(double x);
-LJ_ASMF double lj_vm_golog10(double x);
-LJ_ASMF double lj_vm_gosin(double x);
-LJ_ASMF double lj_vm_gocos(double x);
-LJ_ASMF double lj_vm_gotan(double x);
-LJ_ASMF double lj_vm_goasin(double x);
-LJ_ASMF double lj_vm_goacos(double x);
-LJ_ASMF double lj_vm_goatan(double x);
-LJ_ASMF double lj_vm_gosinh(double x);
-LJ_ASMF double lj_vm_gocosh(double x);
-LJ_ASMF double lj_vm_gotanh(double x);
-LJ_ASMF double lj_vm_gosqrt(double x);
-LJ_ASMF double lj_vm_goatan2(double y, double x);
-LJ_ASMF double lj_vm_gofmod(double x, double y);
-LJ_ASMF double lj_vm_gofrexp(double x, int *e);
+LJ_ASMF double lj_vm_gofrexp(double x, int *e);  /* XRAY */
 #if LJ_HASJIT
 LJ_ASMF LJ_CONSTF double lj_vm_foldfpm(double x, int op);
 #endif
