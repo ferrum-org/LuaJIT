@@ -1109,11 +1109,22 @@ static TValue *api_call_base(lua_State *L, int nargs)
 #define api_call_base(L, nargs)	(L->top - (nargs))
 #endif
 
+/* XRAY: nested C calls overflow the native stack before the Lua stack. */
+static void api_checkccalls(lua_State *L)
+{
+  int depth = 0;
+  void *cf;
+  for (cf = cframe_raw(L->cframe); cf; cf = cframe_raw(cframe_prev(cf)))
+    if (++depth > LJ_MAX_CCALLS)
+      lj_err_msg(L, LJ_ERR_STKOV);
+}
+
 LUA_API void lua_call(lua_State *L, int nargs, int nresults)
 {
   lj_checkapi(L->status == LUA_OK || L->status == LUA_ERRERR,
 	      "thread called in wrong state %d", L->status);
   lj_checkapi_slot(nargs+1);
+  api_checkccalls(L);
   lj_vm_call(L, api_call_base(L, nargs), nresults+1);
 }
 
